@@ -110,3 +110,16 @@ def test_speech_after_an_incomplete_check_clears_the_turn(rig) -> None:
     _run(feed, now, 0.6, False)
     assert mic.flushed_this_turn is True
     assert idles == []
+
+
+def test_a_slow_flush_does_not_eat_the_listening_window(rig) -> None:
+    """Time spent transcribing and delivering a chunk is not counted as the user's silence."""
+    mic, idles, feed, turn = rig
+    turn["p"] = 0.1
+    now = _run(feed, 0.0, 1.0, True)
+    while not mic.flushed_this_turn:
+        now += STEP
+        feed(now, False)
+    # Delivery stalled for 4 s; the first frame after the flush arrives late.
+    now = _run(feed, now + 4.0, 1.0, False)
+    assert idles == []
