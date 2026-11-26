@@ -56,6 +56,12 @@ test("an app switch never lands in the draft", () => {
   }
 });
 
+test("a literal transcript keeps an app-switch lookalike as dictation", () => {
+  const parsed = parseVoiceTranscript("Can you open it", "", "", { literal: true });
+  assert.equal(parsed.result.action, "appended");
+  assert.equal(parsed.nextEditorText.includes("Can you open it"), true);
+});
+
 test("longest suffix beats a shorter stop", () => {
   const matched = matchCommand("stop listening", grammar);
   assert.equal(matched?.phrase, "stop listening");

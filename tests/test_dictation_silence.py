@@ -29,7 +29,7 @@ class _Vad:
 @pytest.fixture
 def rig(monkeypatch):
     monkeypatch.setenv("OMP_VOICE_HANDY", "transcribe-file")
-    monkeypatch.setattr(controller, "transcribe_handy_file", lambda frames: "hello there")
+    monkeypatch.setattr(controller, "transcribe_handy_file", lambda frames: "hello there, this is a real chunk")
     monkeypatch.setattr(controller, "dispatch_transcript", lambda text: {"action": "appended", "draft": text})
     monkeypatch.setattr(controller, "is_voicebox_speaking", lambda: False)
     monkeypatch.setattr(controller, "play_cue", lambda *a, **k: None)
@@ -87,3 +87,17 @@ def test_speech_inside_the_window_postpones_the_end(rig) -> None:
     now = _run(feed, now, 1.0, True)  # resumes talking
     _run(feed, now, 3.0, False)
     assert idles == []
+
+
+def test_a_slow_flush_does_not_eat_the_listening_window(rig) -> None:
+    """Transcribing and delivering a chunk took ~3 s live; the take must not close the moment Handy reopens."""
+    mic, idles, feed = rig
+    now = _run(feed, 0.0, 1.0, True)
+    while not mic.flushed_this_turn:  # silence until the 2 s pause flushes
+        now += STEP
+        feed(now, False)
+    now += 3.0  # the loop was blocked transcribing and delivering; the next frame arrives late
+    feed(now, False)
+    assert idles == []
+    _run(feed, now, 3.5, False)  # 2 s pause + 3.5 s more listening silence passes 5 s
+    assert idles == ["silence_end"]

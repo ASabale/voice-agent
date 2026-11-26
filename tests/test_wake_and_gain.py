@@ -32,12 +32,10 @@ _GRAMMAR = controller.load_command_grammar(_ROOT / "grammar.json")
         "hey, jarvis",
         "ok jarvis",
         "hello jarvis!",
-        "Jarvis",
-        "jarvis?",
-        "jarvis.",
+        "Hey Jarvis.",
     ],
 )
-def test_wake_phrase_accepts_grammar_wakes_and_trailing_punctuation(phrase: str) -> None:
+def test_wake_phrase_accepts_multi_word_wakes_and_trailing_punctuation(phrase: str) -> None:
     assert controller.is_wake_phrase(phrase, grammar=_GRAMMAR)
 
 
@@ -46,14 +44,17 @@ def test_wake_phrase_accepts_grammar_wakes_and_trailing_punctuation(phrase: str)
     [
         "heyjarvis",
         " jarvis",
+        "Jarvis",
+        "jarvis?",
+        "jarvis.",
+        "jarvis;",
         "hey jarvis please",
         "good morning jarvis",
         "stop",
-        "jarvis;",
         "hey. jarvis",
     ],
 )
-def test_wake_phrase_rejects_non_wakes(phrase: str) -> None:
+def test_wake_phrase_rejects_bare_jarvis_and_non_wakes(phrase: str) -> None:
     assert not controller.is_wake_phrase(phrase, grammar=_GRAMMAR)
 
 
@@ -106,7 +107,7 @@ def test_whisper_verifier_accepts_the_wake_file_and_rejects_the_other() -> None:
     from faster_whisper import WhisperModel
 
     whisper = WhisperModel("tiny.en", device="cpu", compute_type="int8")
-    prompt = "Hey Jarvis, Jarvis, send prompt, prompt this, submit prompt, scratch that, undo that, clear draft."
+    prompt = "send prompt, prompt this, submit prompt, scratch that, undo that, clear draft."
     heard: dict[str, str] = {}
     for name in ("hey-jarvis-say.wav", "good-morning-say.wav"):
         samples = _pcm16(_ROOT / "tests" / "fixtures" / name)
@@ -732,17 +733,17 @@ def test_dictation_idle_timeout_cancels_handy_without_calling_it(monkeypatch: py
         )
         return mic
 
-    waiting = tick(14.0, False)
+    waiting = tick(4.0, False)  # under END_SILENCE_SECONDS: still listening
     assert waiting.state == "DICTATING"
     assert cancelled == 0
     assert cues == []
 
-    heard = tick(20.0, True)
+    heard = tick(10.0, True)  # speech keeps it open
     assert heard.state == "DICTATING"
     assert heard.speech_seen_in_chunk is True
     assert cancelled == 0
 
-    expired = tick(15.0, False)
+    expired = tick(6.0, False)  # past END_SILENCE_SECONDS with no speech: the take ends
     assert expired.state == "IDLE"
     assert cancelled == 1
     assert cues == [controller.SOUND_PAUSE]
@@ -2878,7 +2879,7 @@ def test_wake_over_tts_stops_on_the_raw_mic_score(monkeypatch: pytest.MonkeyPatc
         mic.last_manual_check = 1e12
         mic.last_tts_check = 1e12
         mic.raw_oww = _Model(raw_score)
-        mic.raw_frame = np.zeros(1280, dtype=np.int16)
+        mic.raw_wake_score = raw_score
         frame = np.zeros(1280, dtype=np.int16)
         mic.handle_idle_frame(frame, 0.0, 0.0, 0.0, False, "test", _Model(0.05), None, "hey_jarvis", 0.5, __import__("queue").Queue())
         return list(stops)
@@ -3036,7 +3037,8 @@ def test_a_short_utterance_queues_whisper_without_entering_dictation(monkeypatch
     assert heard.whisper_pending["kind"] == "idle_verify"
     assert heard.idle_in_speech is False
     job = heard_jobs.get_nowait()
-    assert job["prompt"].startswith("Hey Jarvis")
+    assert job["prompt"].startswith("send prompt")
+    assert "Jarvis" not in job["prompt"]
 
     quiet, quiet_jobs = feed(1, 7, 100)
     assert quiet.whisper_pending is None

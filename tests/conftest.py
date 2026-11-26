@@ -45,7 +45,8 @@ def isolated_state_dir(monkeypatch, tmp_path):
     state = tmp_path / "omp-voice-state"
     state.mkdir()
     for module in list(sys.modules.values()):
-        if hasattr(module, "STATE_DIR") and hasattr(module, "refresh_render_reference"):
+        # vars(): hasattr would trigger lazy imports (SpeechBrain raises ImportError there).
+        if "STATE_DIR" in vars(module) and "refresh_render_reference" in vars(module):
             monkeypatch.setattr(module, "STATE_DIR", state)
             for name, leaf in (
                 ("SESSION_DIR", "sessions"),
@@ -55,3 +56,6 @@ def isolated_state_dir(monkeypatch, tmp_path):
                 ("TTS_STATE_FILE", "tts-playing.json"),
             ):
                 monkeypatch.setattr(module, name, state / leaf)
+            # The live enrollment would switch the speaker gate on and load SpeechBrain.
+            monkeypatch.setattr(module, "SPEAKER_FILE", state / "speaker.npy")
+            monkeypatch.setattr(module, "_SPEAKER_GATE", None)

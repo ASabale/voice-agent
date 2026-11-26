@@ -34,6 +34,13 @@ class _OwwStub:
         return {"hey_jarvis": 0.0}
 
 
+class _CancellerStub:
+    """Stands in for the WebRTC canceller; these tests only read the per-frame signals."""
+
+    def set_stream_delay(self, _ms: int) -> None:
+        return None
+
+
 def _wav(name: str) -> np.ndarray:
     with wave.open(str(_FIXTURES / name)) as handle:
         return np.frombuffer(handle.readframes(handle.getnframes()), dtype=np.int16).copy()
@@ -141,11 +148,12 @@ def test_holds_duck_the_speaker_and_release_restores_it(monkeypatch, tmp_path) -
     mic.last_manual_check = 1e12
     mic.enter_dictating = lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("enter"))  # type: ignore[method-assign]
     _feed(mic, _wav("stop-say.wav"), jobs, VAD())
-    # The four-frame "Stop." burst opens a hold but is too brief to duck.
+    # Even the four-frame "Stop." burst ducks the reply at once, and the release restores it.
     assert mic.tts_barge_held
-    assert mic.tts_stream_gain is None
+    assert mic.tts_stream_gain is not None
     mic.apply_whisper("tts_barge", "Stop.", None, VAD(), jobs)
     assert mic.tts_stream_gain is None
+    assert _gain(tmp_path) == 1.0
 
     # A sustained burst ducks the reply stream, stays ducked while Whisper
     # decides, and restores on release. The master volume is never touched.
@@ -163,7 +171,7 @@ def test_holds_duck_the_speaker_and_release_restores_it(monkeypatch, tmp_path) -
 
 
 def test_duck_only_after_sustained_loud_frames(monkeypatch, tmp_path) -> None:
-    """A two-frame flicker opens nothing and never ducks; a sustained burst does.
+    """A two-frame flicker never ducks; a sustained burst does.
 
     The duck lowers only the VoiceBox stream gain, never the master volume.
     """
@@ -183,14 +191,13 @@ def test_duck_only_after_sustained_loud_frames(monkeypatch, tmp_path) -> None:
             return 0.9
 
     mic = controller.MicState()
-    for _ in range(4):
+    mic.room.observe(90.0)  # a quiet room heard before playback starts
+    for _ in range(2):
         controller.handle_captured_frame(
             mic, _burst(1), controller.time.time(), "fixture", _OwwStub(), _HotVad(),
             0.40, "hey_jarvis", 0.5, 5.0, 15.0, queue.Queue(maxsize=1),
         )
-    # The hold opens at the third hot frame, but four frames are not enough
-    # to touch the volume.
-    assert mic.tts_barge_held
+    # Two hot frames (160 ms: a cough, a door) never touch the volume.
     assert mic.tts_stream_gain is None
     assert not (tmp_path / "stream-gain.json").exists()
 
@@ -225,6 +232,7 @@ def test_a_stuck_duck_is_restored_by_the_watchdog(monkeypatch, tmp_path) -> None
             return 0.9
 
     mic = controller.MicState()
+    mic.room.observe(90.0)  # a quiet room heard before playback starts
     mic.last_manual_check = 1e12
     for _ in range(8):
         controller.handle_captured_frame(
@@ -280,7 +288,7 @@ def test_duck_scales_the_echo_reference(monkeypatch, tmp_path) -> None:
         "_render_parsed",
         {"aligned": True, "started_at": controller.time.time() - 0.5, "playback_rate": 1.0},
     )
-    monkeypatch.setattr(controller, "playback_echo_canceller", lambda _key: object())
+    monkeypatch.setattr(controller, "playback_echo_canceller", lambda _key: _CancellerStub())
     reverses: list[np.ndarray] = []
 
     def spy(_proc: object, frame: np.ndarray, reverse: np.ndarray) -> np.ndarray:
@@ -373,6 +381,7 @@ def test_cooldown_blocks_ducking_never_detection(monkeypatch, tmp_path) -> None:
 
     jobs: queue.Queue = queue.Queue(maxsize=1)
     mic = controller.MicState()
+    mic.room.observe(90.0)  # a quiet room heard before playback starts
     mic.last_manual_check = 1e12
     for _ in range(6):
         controller.handle_captured_frame(
@@ -444,7 +453,7 @@ def test_a_squashing_canceller_cannot_erase_the_stop(monkeypatch) -> None:
         return (mic // 1000).astype(np.int16)
 
     monkeypatch.setattr(controller, "process_echo_block", _bad_fit)
-    monkeypatch.setattr(controller, "playback_echo_canceller", lambda _key: object())
+    monkeypatch.setattr(controller, "playback_echo_canceller", lambda _key: _CancellerStub())
 
     vad = VAD()
     jobs: queue.Queue = queue.Queue(maxsize=1)
@@ -534,31 +543,34 @@ class _SpeechVad:
         return 0.8
 
 
-def test_ambient_estimate_tracks_rising_then_falling_noise() -> None:
-    """§2A/§11: the ambient estimator follows gradual room changes both ways."""
+def test_room_model_tracks_rising_then_falling_noise() -> None:
+    """§2A/§11: the room percentiles follow gradual room changes, and the window forgets."""
     mic = controller.MicState()
     for level in (60, 90, 140, 200, 300, 400):
         for _ in range(20):
             mic.update_acoustic_estimates(float(level), 0.1)
-    assert 340 <= mic.ambient_short <= 400
-    assert 150 <= mic.ambient_long <= 400  # slow EMA trails the fast one
-    for level in (300, 200, 140, 90, 60):
-        for _ in range(20):
-            mic.update_acoustic_estimates(float(level), 0.1)
-    assert 50 <= mic.ambient_short <= 90
-    assert mic.ambient_long > mic.ambient_short  # long estimate is still coming down
-    assert mic.acoustic_fields()["ambient_confidence"] > 0.0
-
-
-def test_ambient_estimate_rejects_transients_and_speech(monkeypatch) -> None:
-    """§2A: a door slam or a spoken sentence must not raise the room baseline."""
-    mic = controller.MicState()
-    for _ in range(10):
+    # 120 frames: sorted blocks of 20 at 60/90/140/200/300/400.
+    assert mic.room.floor == 90.0  # 20th percentile
+    assert mic.room.babble == 140.0  # median
+    assert mic.room.loud == 400.0  # 90th percentile
+    for _ in range(controller.ROOM_WINDOW_FRAMES):
         mic.update_acoustic_estimates(60.0, 0.1)
-    baseline = mic.ambient_short
-    mic.update_acoustic_estimates(1762.0, 0.1)  # transient spike, 4x guard
+    assert mic.room.floor == mic.room.babble == mic.room.loud == 60.0
+    fields = mic.acoustic_fields()
+    assert fields["room_babble"] == 60.0
+    assert fields["ambient_rms"] == fields["room_babble"]
+
+
+def test_room_model_keeps_speech_but_one_spike_or_voice_does_not_move_the_median() -> None:
+    """§2A: speech-like frames stay in the room window; the percentiles absorb them."""
+    mic = controller.MicState()
+    for _ in range(40):
+        mic.update_acoustic_estimates(60.0, 0.1)
+    mic.update_acoustic_estimates(1762.0, 0.1)  # transient spike
     mic.update_acoustic_estimates(2500.0, 0.8)  # human speech
-    assert mic.ambient_short == baseline
+    assert len(mic.room.levels) == 42
+    assert mic.room.babble == 60.0
+    assert mic.room.loud == 60.0
     assert mic.echo_full_gain == 0.0
 
 
@@ -571,7 +583,7 @@ def test_echo_estimate_survives_ducking_without_collapsing() -> None:
     """
     mic = controller.MicState()
     mic.tts_active = True
-    mic.ambient_short = mic.ambient_long = 90.0
+    mic.room.observe(90.0)
     for _ in range(12):
         mic.update_acoustic_estimates(175.0, 0.1)
     assert 60 <= mic.echo_full_gain <= 110
@@ -600,7 +612,7 @@ def test_a_stale_reference_is_not_attributed_to_the_speaker(monkeypatch) -> None
         "_render_parsed",
         {"aligned": True, "started_at": controller.time.time() - 1.0, "playback_rate": 1.0},
     )
-    monkeypatch.setattr(controller, "playback_echo_canceller", lambda _key: object())
+    monkeypatch.setattr(controller, "playback_echo_canceller", lambda _key: _CancellerStub())
     monkeypatch.setattr(controller, "process_echo_block", lambda _proc, frame, _reverse: frame)
     controller.cancel_playback_echo(np.full(1280, 18000, dtype=np.int16), controller.time.time())
     assert controller._last_ref_rms >= controller.ECHO_REF_ACTIVE_RMS  # the signal exists
@@ -609,7 +621,7 @@ def test_a_stale_reference_is_not_attributed_to_the_speaker(monkeypatch) -> None
 
     mic = controller.MicState()
     mic.tts_active = True
-    mic.ambient_short = mic.ambient_long = 90.0
+    mic.room.observe(90.0)
     for _ in range(12):
         mic.update_acoustic_estimates(175.0, 0.1)
     assert 60 <= mic.echo_full_gain <= 110  # the bleed is still measurable
@@ -642,7 +654,7 @@ def test_rising_ambient_noise_alone_neither_holds_nor_ducks(monkeypatch, tmp_pat
     assert not calls
     # The first pre-playback frame seeds ambient; playback noise never feeds it
     # (spec §2A protection), it is attributed to the echo path instead.
-    assert mic.ambient_short <= 100.0
+    assert mic.room.babble <= 100.0
     assert mic.echo_full_gain > 150
 
 
@@ -730,7 +742,7 @@ def test_dictation_frames_are_attributed_to_bleed_or_person() -> None:
     """
     mic = controller.MicState()
     mic.tts_active = True
-    mic.ambient_short = mic.ambient_long = 90.0
+    mic.room.observe(90.0)
     mic.echo_full_gain = 175.0
     controller._duck_ratio = 1.0
     for _ in range(10):

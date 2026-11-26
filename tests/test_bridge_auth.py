@@ -138,6 +138,24 @@ def test_dispatch_transcript_flags_wake(monkeypatch):
     assert bodies[-1].get("wake") is True
 
 
+def test_dispatch_transcript_marks_unknown_app_switch_literal(monkeypatch):
+    bodies: list[dict] = []
+
+    def fake_bridge(path: str, method: str = "GET", body: dict | None = None, timeout: float = 0.0, base: str | None = None) -> dict:
+        if path == "/status":
+            return {"ok": True, "version": 2}
+        bodies.append(body or {})
+        return {"ok": True, "action": "appended", "draft": "x"}
+
+    monkeypatch.setattr(controller, "bridge_request", fake_bridge)
+    monkeypatch.setattr(controller, "resolve_delivery", lambda: {"mode": "bridge", "port": 43212, "focused_text": False})
+    monkeypatch.setattr(controller.ACTUATOR, "resolve_app", lambda _tail: None)
+    controller.dispatch_transcript("Can you open it")
+    assert bodies[-1].get("literal") is True
+    controller.dispatch_transcript("hello there")
+    assert "literal" not in bodies[-1]
+
+
 def test_recent_wake_window():
     mic = controller.MicState()
     assert mic.recent_wake() is False

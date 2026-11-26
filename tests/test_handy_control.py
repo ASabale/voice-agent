@@ -317,7 +317,7 @@ def test_an_appended_flush_records_appended_and_stays_dictating(monkeypatch: pyt
 
     def dispatch(text: str) -> dict[str, str]:
         posted.append(text)
-        return {"action": "appended", "draft": "Thanks."}
+        return {"action": "appended", "draft": "Thanks for the update."}
 
     def start(*_a: object, **_k: object) -> bool:
         nonlocal starts
@@ -329,7 +329,7 @@ def test_an_appended_flush_records_appended_and_stays_dictating(monkeypatch: pyt
 
     monkeypatch.setattr(controller.sqlite3, "connect", _db)
     monkeypatch.setattr(controller, "dispatch_transcript", dispatch)
-    monkeypatch.setattr(controller, "wait_for_new_history_row", lambda _prev, timeout_sec=2.2: (8, "Thanks."))
+    monkeypatch.setattr(controller, "wait_for_new_history_row", lambda _prev, timeout_sec=2.2: (8, "Thanks for the update."))
     monkeypatch.setattr(controller, "latest_history_row", lambda: (0, ""))
     monkeypatch.setattr(controller, "play_cue", lambda *_a, **_k: None)
     monkeypatch.setattr(controller, "write_status", lambda state, payload: status.append((state, payload)))
@@ -375,7 +375,7 @@ def test_an_appended_flush_records_appended_and_stays_dictating(monkeypatch: pyt
         queue.Queue(),
     )
     assert mic.state == "DICTATING"
-    assert posted == ["Thanks."]
+    assert posted == ["Thanks for the update."]
     assert starts == 1
     assert calls == [[controller.HANDY_BIN, "--toggle-transcription"]]
     assert [(state, fields["last_action"]) for state, fields in status] == [("DICTATING", "appended")]
@@ -395,7 +395,7 @@ def test_an_older_history_read_does_not_replace_the_consumed_flush_row(monkeypat
 
     monkeypatch.setattr(controller.sqlite3, "connect", _db)
     monkeypatch.setattr(controller, "dispatch_transcript", dispatch)
-    monkeypatch.setattr(controller, "wait_for_new_history_row", lambda _prev, timeout_sec=2.2: (8, "Thanks."))
+    monkeypatch.setattr(controller, "wait_for_new_history_row", lambda _prev, timeout_sec=2.2: (8, "Thanks for the update."))
     monkeypatch.setattr(controller, "latest_history_row", lambda: (latest["id"], latest["text"]))
     monkeypatch.setattr(controller, "play_cue", lambda *_a, **_k: None)
     monkeypatch.setattr(controller, "write_status", lambda *_a, **_k: None)
@@ -427,13 +427,13 @@ def test_an_older_history_read_does_not_replace_the_consumed_flush_row(monkeypat
     mic.dict_speech_frames = [np.zeros(1280, dtype=np.int16)]
     frame = np.zeros(1280, dtype=np.int16)
     mic.handle_dictating_frame(frame, now, 0.0, 0.0, False, _Reset(), _Reset(), 5.0, 15.0, queue.Queue())
-    assert posted == ["Thanks."]
+    assert posted == ["Thanks for the update."]
     assert mic.last_history_id == 8
 
     latest["id"] = 8
-    latest["text"] = "Thanks."
+    latest["text"] = "Thanks for the update."
     mic.handle_dictating_frame(frame, now + 0.1, 0.0, 0.0, False, _Reset(), _Reset(), 5.0, 15.0, queue.Queue())
-    assert posted == ["Thanks."]
+    assert posted == ["Thanks for the update."]
     assert mic.last_history_id == 8
     assert mic.state == "DICTATING"
 
@@ -458,7 +458,7 @@ def test_chunk_restart_timing_follows_the_frame_clock_not_wall_monotonic(monkeyp
     )
     monkeypatch.setattr(controller.sqlite3, "connect", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("history.db")))
     monkeypatch.setattr(controller, "dispatch_transcript", dispatch)
-    monkeypatch.setattr(controller, "wait_for_new_history_row", lambda _prev, timeout_sec=2.2: (8, "Thanks."))
+    monkeypatch.setattr(controller, "wait_for_new_history_row", lambda _prev, timeout_sec=2.2: (8, "Thanks for the update."))
     monkeypatch.setattr(controller, "latest_history_row", lambda: (latest["id"], latest["text"]))
     monkeypatch.setattr(controller, "play_cue", lambda *_a, **_k: None)
     monkeypatch.setattr(controller, "write_status", lambda *_a, **_k: None)
@@ -490,10 +490,10 @@ def test_chunk_restart_timing_follows_the_frame_clock_not_wall_monotonic(monkeyp
     mic.dict_speech_frames = [np.zeros(1280, dtype=np.int16)]
     frame = np.zeros(1280, dtype=np.int16)
     mic.handle_dictating_frame(frame, now, 0.0, 0.0, False, _Reset(), _Reset(), 5.0, 15.0, queue.Queue())
-    assert posted == ["Thanks."]
+    assert posted == ["Thanks for the update."]
     assert mic.chunk_started_at == now
     latest["id"] = 8
-    latest["text"] = "Thanks."
+    latest["text"] = "Thanks for the update."
     mic.handle_dictating_frame(frame, now + 0.1, 0.0, 0.0, False, _Reset(), _Reset(), 5.0, 15.0, queue.Queue())
     assert mic.state == "DICTATING"
 
@@ -648,7 +648,7 @@ def test_a_newer_history_row_is_dispatched_once_after_the_flush(monkeypatch: pyt
 
     monkeypatch.setattr(controller.sqlite3, "connect", _db)
     monkeypatch.setattr(controller, "dispatch_transcript", dispatch)
-    monkeypatch.setattr(controller, "wait_for_new_history_row", lambda _prev, timeout_sec=2.2: (8, "Thanks."))
+    monkeypatch.setattr(controller, "wait_for_new_history_row", lambda _prev, timeout_sec=2.2: (8, "Thanks for the update."))
     monkeypatch.setattr(controller, "latest_history_row", latest)
     monkeypatch.setattr(controller, "play_cue", lambda *_a, **_k: None)
     monkeypatch.setattr(controller, "write_status", lambda *_a, **_k: None)
@@ -680,15 +680,15 @@ def test_a_newer_history_row_is_dispatched_once_after_the_flush(monkeypatch: pyt
     mic.dict_speech_frames = [np.zeros(1280, dtype=np.int16)]
     frame = np.zeros(1280, dtype=np.int16)
     mic.handle_dictating_frame(frame, now, 0.0, 0.0, False, _Reset(), _Reset(), 5.0, 15.0, queue.Queue())
-    assert posted == ["Thanks."]
+    assert posted == ["Thanks for the update."]
     assert mic.last_history_id == 8
 
     mic.handle_dictating_frame(frame, now + 0.1, 0.0, 0.0, False, _Reset(), _Reset(), 5.0, 15.0, queue.Queue())
-    assert posted == ["Thanks.", "Next line."]
+    assert posted == ["Thanks for the update.", "Next line."]
     assert mic.last_history_id == 9
 
     mic.handle_dictating_frame(frame, now + 0.2, 0.0, 0.0, False, _Reset(), _Reset(), 5.0, 15.0, queue.Queue())
-    assert posted == ["Thanks.", "Next line."]
+    assert posted == ["Thanks for the update.", "Next line."]
     assert mic.state == "DICTATING"
 
 
@@ -1342,12 +1342,11 @@ def _install_fallback(monkeypatch: pytest.MonkeyPatch, posted: list[str]) -> Non
     monkeypatch.setattr(
         controller.MicState,
         "transcribe_local_fallback",
-        lambda _self, _jobs, _frames: "Thank you.",
+        lambda _self, _jobs, _frames: "Thank you for the update.",
     )
     for name in (
         "silence_speech",
         "stop_playback",
-        "handy_cancel",
         "pause_tts_clips",
         "kill_tts_clips",
         "bridge_request",
@@ -1377,5 +1376,5 @@ def test_attributed_chunk_keeps_the_local_fallback_transcript(monkeypatch: pytes
     mic = controller.MicState()
     mic.dict_human_frames = controller.DICT_HUMAN_MIN_FRAMES
     _flush_mic(mic)
-    assert posted == ["Thank you."]
+    assert posted == ["Thank you for the update."]
     assert mic.state == "IDLE"

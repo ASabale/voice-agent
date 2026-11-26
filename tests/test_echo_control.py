@@ -64,6 +64,9 @@ def _reset_echo_state() -> None:
     controller._render_file_key = None
     controller._render_paused_at = None
     controller._render_paused_seconds = 0.0
+    controller._echo_lag_recent.clear()
+    controller._echo_lag_applied = 0
+    controller._echo_trail_ms = 0
     yield
     controller._echo_ap = None
     controller._echo_key = None
@@ -71,6 +74,9 @@ def _reset_echo_state() -> None:
     controller._render_samples = None
     controller._render_parsed = None
     controller._render_file_key = None
+    controller._echo_lag_recent.clear()
+    controller._echo_lag_applied = 0
+    controller._echo_trail_ms = 0
 
 
 def _stereo_wav(path: Path, left: np.ndarray, right: np.ndarray, rate: int) -> int:

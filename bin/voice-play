@@ -132,9 +132,20 @@ def main() -> int:
 
     gain = _load_gain(args.gain_file)
     target = gain
+    fade = max(1, int(rate * 0.03))  # 30 ms: long enough to avoid a click, short enough to feel instant
+    # The clip's last samples ramp to zero too, so a clip that ends mid-waveform does not click.
+    tail = min(fade, len(samples))
+    samples = samples.astype(np.float32)
+    samples[len(samples) - tail :] *= np.linspace(1.0, 0.0, tail, dtype=np.float32)[:, None]
     with sd.OutputStream(samplerate=rate, channels=channels, dtype="int16") as out:
-        for i in range(0, len(samples), chunk):
+        i = 0
+        while i < len(samples):
             if stop["flag"]:
+                # A stop fades the next 30 ms out instead of cutting mid-waveform:
+                # an abrupt cut (and kill -9) was heard as a screech at the end of replies.
+                ramp = samples[i : i + fade] * gain
+                ramp *= np.linspace(1.0, 0.0, len(ramp), dtype=np.float32)[:, None]
+                out.write(ramp.astype(np.int16))
                 break
             # Ramp toward the target gain so a duck change does not click.
             if gain != target:
@@ -144,6 +155,7 @@ def main() -> int:
                     gain = target
             target = _load_gain(args.gain_file)
             out.write((samples[i : i + chunk] * gain).astype(np.int16))
+            i += chunk
     return 0
 
 

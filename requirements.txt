@@ -3,4 +3,5 @@ sounddevice>=0.4,<1
 faster-whisper>=1.0,<2
 openwakeword>=0.6,<1
 onnxruntime>=1.16,<2
+speechbrain>=1.0,<2
 # WebRTC AEC is Apple Silicon / CPython 3.12 only. See requirements-aec.txt.

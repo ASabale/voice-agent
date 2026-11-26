@@ -62,7 +62,7 @@ def test_stream_duck_halves_when_ambient_dominates(monkeypatch, tmp_path) -> Non
     monkeypatch.setattr(controller, "STATE_DIR", tmp_path)
     state = controller.MicState()
     state.echo_full_gain = 30.0
-    state.ambient_short = 60.0
+    state.room.observe(60.0)
     controller.duck_output_volume(state)
     assert _gain(tmp_path) == 0.6
 

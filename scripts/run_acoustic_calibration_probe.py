@@ -84,8 +84,8 @@ def main() -> int:
             "tag": tag,
             "state": s.get("state"),
             "ambient_rms": s.get("ambient_rms"),
-            "ambient_long_rms": s.get("ambient_long_rms"),
-            "ambient_confidence": s.get("ambient_confidence"),
+            "room_floor": s.get("room_floor"),
+            "room_loud": s.get("room_loud"),
             "echo_rms_full_gain": s.get("echo_rms_full_gain"),
             "echo_rms_current": s.get("echo_rms_current"),
             "near_end_rms": s.get("near_end_rms"),
@@ -135,7 +135,8 @@ def main() -> int:
 
     summary = {
         "idle_ambient": agg("idle", "ambient_rms"),
-        "idle_confidence": agg("idle", "ambient_confidence"),
+        "idle_room_floor": agg("idle", "room_floor"),
+        "idle_room_loud": agg("idle", "room_loud"),
         "playback_echo_full_gain": agg("playback", "echo_rms_full_gain"),
         "playback_echo_current": agg("playback", "echo_rms_current"),
         "playback_ambient": agg("playback", "ambient_rms"),

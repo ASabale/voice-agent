@@ -108,12 +108,13 @@ RMS_LAPTOP_OVER_TTS_FLOOR = 140.0
 RMS_TTS_CLIP_HEADPHONE = 250.0
 RMS_TTS_CLIP_LAPTOP = 80.0
 RMS_IDLE_UTTERANCE = 450.0
-RMS_QUIET_BOOST = 1200.0
 RMS_LOCAL_FALLBACK_FLOOR = 350.0
 REVERB_TAIL_GUARD_SECONDS = 0.60
 WAKE_COOLDOWN_SECONDS = 0.6
 # After the user closes Handy's window, a weak score must not open it again.
 DISMISS_WAKE_SECONDS = 45.0
+# A wake block after a TTS barge stop. The reply is already dead by then; only its tail needs guarding.
+TTS_STOP_WAKE_BLOCK_SECONDS = 2.0
 # Over a reply, "Hey Jarvis" scores 0.26-0.99 on the raw or the echo-cancelled
 # mic, while YouTube, chatter and the reply itself stay under 0.08 (live probe
 # 2026-11-21). The canceller can strip the same-voice wake phrase, so both are
@@ -149,20 +150,55 @@ UNMUTE_SECOND_DELAY_SECONDS = 0.65
 # a keyboard clatter, or a distant conversation opens the hold but must not
 # flicker the speaker volume. The duck itself ramps in steps instead of one
 # hard jump.
-DUCK_MIN_HOT_FRAMES = 5        # 80 ms frames: ~0.4 s of continuous hot audio
+DUCK_MIN_HOT_FRAMES = 3        # 80 ms frames: ~0.24 s of continuous hot audio; a spoken "Stop." ducks at once
 DUCK_MIN_RMS_FACTOR = 1.5      # duck only above 1.5x the hold gate, not just at it
 DUCK_MAX_STUCK_SECONDS = 8.0   # watchdog: a stuck hold never leaves the speaker ducked
 DUCK_RETRY_BASE_SECONDS = 2.0  # first backoff after a failed restore attempt
 DUCK_RETRY_MAX_SECONDS = 16.0  # ceiling on the restore retry backoff
-# Three-source estimation (spec §2): ambient, speaker echo, and near-end
-# speech are tracked separately so ducking is a measured decision. The
-# transient factor rejects spikes more than 4x the current estimate; the
-# VAD guard stops human speech from being learned as room noise.
-AMBIENT_ALPHA_SHORT = 0.20     # fast EMA for gradual room changes
-AMBIENT_ALPHA_LONG = 0.02      # slow EMA for drift and confidence
+# Room noise (spec 10): one rolling window of mic rms, kept while nothing plays
+# and the user is not dictating. Speech-like noise stays in on purpose; the
+# percentiles describe the room, not a VAD-gated mean.
+ROOM_WINDOW_FRAMES = 375        # ~30 s of 80 ms frames
+ROOM_FLOOR_PERCENTILE = 0.20
+ROOM_LOUD_PERCENTILE = 0.90
+# User speech sits at least SNR_FACTOR x room babble (2.0 = +6 dB). Babble at
+# any level below that is the room, not the person. Tests cover 2x and 3x.
+SNR_FACTOR = 2.0
+# Three-source estimation (spec §2): room noise, speaker echo, and near-end
+# speech are tracked separately so ducking is a measured decision.
 AMBIENT_SPEECH_VAD_GUARD = 0.35
-AMBIENT_TRANSIENT_FACTOR = 4.0
+ECHO_TRANSIENT_FACTOR = 4.0
 ECHO_ALPHA = 0.25
+# A first chunk after a wake this short, with no command in it, is a false wake.
+FALSE_WAKE_MAX_WORDS = 2
+
+
+@dataclass
+class RoomNoiseModel:
+    """Rolling room-noise levels: the only room estimator in the controller.
+
+    `floor` is the 20th percentile, `babble` the median, `loud` the 90th. Babble
+    is what the room sounds like with people in it, so it sets the SNR gate.
+    """
+
+    levels: deque = field(default_factory=lambda: deque(maxlen=ROOM_WINDOW_FRAMES))
+    floor: float = 0.0
+    babble: float = 0.0
+    loud: float = 0.0
+
+    def observe(self, rms: float) -> None:
+        self.levels.append(rms)
+        ordered = sorted(self.levels)
+        last = len(ordered) - 1
+        self.floor = ordered[int(ROOM_FLOOR_PERCENTILE * last)]
+        self.babble = ordered[last // 2]
+        self.loud = ordered[int(ROOM_LOUD_PERCENTILE * last)]
+
+
+def speech_floor_rms(room_babble: float) -> float:
+    """Lowest rms that can be the user: the speech floor, or SNR over the room babble."""
+    return max(RMS_SPEECH_FLOOR, SNR_FACTOR * room_babble)
+
 DUCK_AMBIENT_DOMINANCE = 1.0   # when bleed <= ambient, deep ducking has no measured benefit
 # Explicit duck bounds (spec §3): measured bleed response on this machine is
 # visible at 30-70% attenuation; below 10% the volume change is inaudible and
@@ -242,6 +278,175 @@ BRIDGE_TOKEN_HEADER = "X-OMP-Voice-Token"
 # A send phrase only submits if a wake fired this recently (mirrors the
 # extension's WAKE_GATE_MS).
 WAKE_SEND_WINDOW_SECONDS = 30.0
+
+# Speaker gate: only the enrolled user's voice counts as user speech.
+# ECAPA-TDNN (SpeechBrain, Apache-2.0) cosine score against the enrolled mean.
+SPEAKER_FILE = Path(os.environ.get("OMP_VOICE_SPEAKER_FILE", str(Path.home() / ".local" / "share" / "omp-voice" / "speaker.npy")))
+SPEAKER_MODEL = "speechbrain/spkrec-ecapa-voxceleb"
+SPEAKER_MODEL_DIR = SPEAKER_FILE.parent / "models" / "spkrec-ecapa-voxceleb"
+# Measured 2026-11-25 on the controller's own mic path (sounddevice), enrollment from
+# live mic takes: user min 0.49 / median 0.64; another voice (old probe captures)
+# max 0.07. Replies use a clone of the user's voice (VoiceBox profile "Akshay"), so
+# echo scores like the user: the gate rejects other people, AEC must handle echo.
+SPEAKER_THRESHOLD = 0.40
+SPEAKER_SAMPLE_RATE = 16000
+SPEAKER_MIN_SECONDS = 1.0
+SPEAKER_ENROLL_SECONDS = 30.0
+SPEAKER_ENROLL_WINDOW_SECONDS = 3.0
+
+
+def _unit(v: np.ndarray) -> np.ndarray:
+    n = float(np.linalg.norm(v))
+    return v / n if n > 0 else v
+
+
+def enrollment_windows(audio_16k: np.ndarray) -> list[np.ndarray]:
+    """Split a clip into enrollment windows; a trailing piece under 1 s is dropped."""
+    win = int(SPEAKER_ENROLL_WINDOW_SECONDS * SPEAKER_SAMPLE_RATE)
+    minimum = int(SPEAKER_MIN_SECONDS * SPEAKER_SAMPLE_RATE)
+    return [audio_16k[i : i + win] for i in range(0, len(audio_16k), win) if len(audio_16k[i : i + win]) >= minimum]
+
+
+def build_enrollment(clips_16k: list[np.ndarray], embed) -> np.ndarray:
+    """Mean of unit-normalized embeddings over every enrollment window; the result is unit length."""
+    vecs = [_unit(np.asarray(embed(w), dtype=np.float32).reshape(-1)) for c in clips_16k for w in enrollment_windows(c)]
+    if not vecs:
+        raise ValueError("enrollment needs at least one clip of 1 s or more")
+    return _unit(np.mean(np.stack(vecs), axis=0))
+
+
+def _ecapa_embedder():
+    """Lazy: importing SpeechBrain pulls in torch, so only enroll and an enrolled gate pay for it."""
+    from speechbrain.inference.speaker import EncoderClassifier
+    import torch
+
+    model = EncoderClassifier.from_hparams(source=SPEAKER_MODEL, savedir=str(SPEAKER_MODEL_DIR), run_opts={"device": "cpu"})
+
+    def embed(audio_16k: np.ndarray) -> np.ndarray:
+        wav = torch.from_numpy(np.ascontiguousarray(audio_16k, dtype=np.float32)).unsqueeze(0)
+        with torch.no_grad():
+            return model.encode_batch(wav).squeeze().numpy()
+
+    return embed
+
+
+class SpeakerGate:
+    """Accepts a 1 s+ VAD-positive segment only if its embedding matches the enrolled user.
+
+    Without an enrollment file the gate is disabled and admits everything (logged once).
+    """
+
+    def __init__(self, path: Path | None = None, embedder=None, threshold: float = SPEAKER_THRESHOLD):
+        path = SPEAKER_FILE if path is None else path
+        self.threshold = threshold
+        self._embedder = embedder
+        self._enrolled: np.ndarray | None = None
+        if path.exists():
+            self._enrolled = _unit(np.load(path).astype(np.float32).reshape(-1))
+        else:
+            log(f"Speaker gate disabled: no enrollment at {path} (run omp-voice-controller enroll)")
+
+    @property
+    def enabled(self) -> bool:
+        return self._enrolled is not None
+
+    def _embed(self, audio_16k: np.ndarray) -> np.ndarray:
+        if self._embedder is None:
+            self._embedder = _ecapa_embedder()
+        return _unit(np.asarray(self._embedder(audio_16k), dtype=np.float32).reshape(-1))
+
+    def is_user(self, audio_16k: np.ndarray) -> tuple[bool, float]:
+        """Return (is the enrolled user, cosine score). Needs an enrollment and a segment of 1 s or more."""
+        if self._enrolled is None:
+            raise RuntimeError("speaker gate has no enrollment")
+        if len(audio_16k) < SPEAKER_MIN_SECONDS * SPEAKER_SAMPLE_RATE:
+            raise ValueError(f"segment is {len(audio_16k) / SPEAKER_SAMPLE_RATE:.2f}s; need {SPEAKER_MIN_SECONDS:.1f}s")
+        score = float(np.dot(self._embed(audio_16k), self._enrolled))
+        return score >= self.threshold, score
+
+    def admits(self, audio_16k: np.ndarray) -> bool:
+        """Wiring gate: passes when disabled or when the clip holds under 1 s of speech.
+
+        Live clips include the pause around a phrase; scoring the pause instead of
+        the voice rejected the user ("send that" scored 0.02 on 2026-11-25).
+        """
+        if not self.enabled:
+            return True
+        speech = speech_only(audio_16k)
+        if len(speech) < SPEAKER_MIN_SECONDS * SPEAKER_SAMPLE_RATE:
+            return True
+        ok, score = self.is_user(speech)
+        if not ok:
+            log(f"Speaker gate rejected segment (score={score:.2f} < {self.threshold:.2f})")
+        return ok
+
+
+_SPEAKER_GATE: SpeakerGate | None = None
+
+
+def speaker_admits(audio_16k: np.ndarray) -> bool:
+    global _SPEAKER_GATE
+    if _SPEAKER_GATE is None:
+        _SPEAKER_GATE = SpeakerGate()
+    return _SPEAKER_GATE.admits(audio_16k)
+
+
+def load_wav_16k(path: str) -> np.ndarray:
+    """16 kHz mono 16-bit PCM WAV to float32 in [-1, 1]. Other formats are rejected, not resampled."""
+    import wave
+
+    with wave.open(path, "rb") as w:
+        if w.getframerate() != SPEAKER_SAMPLE_RATE or w.getnchannels() != 1 or w.getsampwidth() != 2:
+            raise ValueError(f"{path}: need 16 kHz mono 16-bit PCM WAV")
+        raw = w.readframes(w.getnframes())
+    return np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+
+
+_SPEECH_VAD = None
+
+
+def speech_only(audio_16k: np.ndarray, threshold: float = VAD_THRESHOLD) -> np.ndarray:
+    """Keep only the 80 ms frames Silero calls speech, so pauses and room noise are never scored."""
+    global _SPEECH_VAD
+    if _SPEECH_VAD is None:
+        from openwakeword.vad import VAD
+
+        _SPEECH_VAD = VAD()
+    vad = _SPEECH_VAD
+    pcm = np.clip(audio_16k * 32768.0, -32768, 32767).astype(np.int16)
+    frames = [pcm[i : i + 1280] for i in range(0, len(pcm) - 1280 + 1, 1280)]
+    kept = [f for f in frames if float(vad.predict(f)) >= threshold]
+    return (np.concatenate(kept).astype(np.float32) / 32768.0) if kept else np.zeros(0, dtype=np.float32)
+
+
+def cmd_enroll(from_wavs: list[str] | None) -> int:
+    if from_wavs:
+        clips = [load_wav_16k(p) for p in from_wavs]
+    else:
+        import sounddevice as sd
+        import wave
+
+        print(f"Recording {SPEAKER_ENROLL_SECONDS:.0f}s. Read something aloud in your normal voice...", flush=True)
+        rec = sd.rec(int(SPEAKER_ENROLL_SECONDS * SPEAKER_SAMPLE_RATE), samplerate=SPEAKER_SAMPLE_RATE, channels=1, dtype="float32")
+        sd.wait()
+        clips = [rec[:, 0]]
+        # Keep the raw take so the enrollment can be checked or rebuilt later.
+        with wave.open(str(SPEAKER_FILE.with_suffix(".wav")), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(SPEAKER_SAMPLE_RATE)
+            w.writeframes(np.clip(clips[0] * 32768.0, -32768, 32767).astype(np.int16).tobytes())
+    speech = [speech_only(c) for c in clips]
+    seconds = sum(len(s) for s in speech) / SPEAKER_SAMPLE_RATE
+    if seconds < 10.0:
+        print(f"Only {seconds:.1f}s of speech detected; need 10s. Speak closer to the mic and retry.", file=sys.stderr)
+        return 1
+    mean = build_enrollment(speech, _ecapa_embedder())
+    SPEAKER_FILE.parent.mkdir(parents=True, exist_ok=True)
+    np.save(SPEAKER_FILE, mean)
+    print(json.dumps({"ok": True, "path": str(SPEAKER_FILE), "dim": int(mean.shape[0]), "clips": len(clips), "speech_seconds": round(seconds, 1)}, indent=2))
+    return 0
+
 
 
 def _write_private(path: Path, text: str) -> None:
@@ -845,7 +1050,7 @@ def aec_window_fields() -> dict:
 
 def playback_echo_canceller(file_key):
     """One canceller per clip. A new file starts from an empty filter."""
-    global _echo_ap, _echo_key, _echo_unavailable
+    global _echo_ap, _echo_key, _echo_unavailable, _echo_lag_applied, _echo_trail_ms
     if _echo_unavailable:
         return None
     if _echo_ap is not None and _echo_key == file_key:
@@ -859,6 +1064,9 @@ def playback_echo_canceller(file_key):
         return None
     _echo_ap = processor
     _echo_key = file_key
+    _echo_lag_applied = 0
+    _echo_trail_ms = 0
+    _echo_lag_recent.clear()
     log_once("echo-cancel", "WebRTC echo control on the playback reference")
     return processor
 
@@ -888,6 +1096,90 @@ def _guard_reference(
         rate,
         paused_playback_seconds(captured_at),
     )
+
+
+# Echo lag. The render-to-microphone delay is measured from the audio on each
+# block. Only blocks that correlate like echo count, and a one-sample wobble is
+# ignored by hysteresis. The lag is split between WebRTC's own trail window
+# (set_stream_delay) and a delayed reference for the excess.
+AEC_LAG_HISTORY = 5
+AEC_LAG_HYSTERESIS_SAMPLES = 16  # 1 ms: a one-sample shift of the reference ruins speech-band cancellation
+AEC_WEBRTC_TRAIL_SAMPLES = 4800  # 300 ms: the far edge of WebRTC's measured trailing-echo window
+_echo_lag_applied = 0
+_echo_trail_ms = 0
+_echo_lag_recent: deque = deque(maxlen=AEC_LAG_HISTORY)
+
+
+def _set_webrtc_trail(processor, trail_samples: int) -> None:
+    """Tell WebRTC the trailing delay it must cancel. Applied only on change."""
+    global _echo_trail_ms
+    ms = int(round(trail_samples * 1000 / MIC_RENDER_RATE))
+    if ms != _echo_trail_ms:
+        processor.set_stream_delay(ms)
+        _echo_trail_ms = ms
+
+
+def echo_lag_estimate(
+    mic: np.ndarray, render: np.ndarray, end_position: int, max_lag: int
+) -> tuple[int | None, float]:
+    """Render-sample lag (0..max_lag) where the mic block best matches the render, and its correlation.
+
+    end_position is the render index just after the block. Same normalized
+    statistic as echo_correlation, but it reports where the peak sits.
+    """
+    n = len(mic)
+    if n == 0 or max_lag < 0 or len(render) == 0:
+        return None, 0.0
+    mic_f = mic.astype(np.float64)
+    mic_energy = float(mic_f @ mic_f)
+    if mic_energy == 0.0:
+        return None, 0.0
+    origin = end_position - n - max_lag
+    lo = max(0, origin)
+    hi = min(len(render), end_position)
+    if hi <= lo:
+        return None, 0.0
+    win = np.zeros(n + max_lag, dtype=np.float64)
+    win[lo - origin : hi - origin] = render[lo:hi]
+    spans = max_lag + 1
+    size = 1 << (len(win) + n - 1).bit_length()
+    corr = np.fft.irfft(np.fft.rfft(win, size) * np.conj(np.fft.rfft(mic_f, size)), size)[:spans]
+    prefix = np.cumsum(win * win)
+    energies = prefix[n - 1 : n - 1 + spans] - np.concatenate(([0.0], prefix[: spans - 1]))
+    live = energies > 0.0
+    if not live.any():
+        return None, 0.0
+    score = np.zeros(spans)
+    score[live] = np.abs(corr[live]) / np.sqrt(mic_energy * energies[live])
+    k = int(np.argmax(score))
+    return max_lag - k, float(score[k])
+
+
+def settled_echo_lag(
+    mic: np.ndarray,
+    render: np.ndarray,
+    when: float,
+    started: float,
+    paused: float,
+    rate: float,
+) -> int:
+    """Measured render-to-microphone lag in wall-clock mic-rate samples, or 0.
+
+    Zero until a block has correlated like echo. The render-sample lag is
+    converted to wall time: one wall second consumes `rate` file seconds. The
+    reference is delayed by this amount so the filter sees the echo aligned.
+    """
+    global _echo_lag_applied
+    end_position = render_cursor(started, when - paused, MIC_RENDER_RATE, rate)
+    max_lag = int(AEC_ATTRIBUTION_LAG_MS * MIC_RENDER_RATE * rate / 1000)
+    lag, corr = echo_lag_estimate(mic, render, end_position, max_lag)
+    if lag is not None and corr >= AEC_CORRELATION_GUARD:
+        _echo_lag_recent.append(int(round(lag / rate)))
+    if _echo_lag_recent:
+        measured = int(np.median(_echo_lag_recent))
+        if abs(measured - _echo_lag_applied) >= AEC_LAG_HYSTERESIS_SAMPLES:
+            _echo_lag_applied = measured
+    return _echo_lag_applied
 
 
 def echo_correlation(mic: np.ndarray, reference: np.ndarray) -> float:
@@ -946,7 +1238,7 @@ def cancel_playback_echo(frame: np.ndarray, captured_at: float | None = None) ->
 
     No reference means the block is unchanged. Idle audio is not filtered.
     """
-    global _last_ref_rms, _last_echo_corr, _last_mic_rms
+    global _last_ref_rms, _last_echo_corr, _last_mic_rms, _last_residual_corr
     parsed = _render_parsed
     samples = _render_samples
     mic = np.asarray(frame, dtype=np.int16).reshape(-1)
@@ -969,14 +1261,20 @@ def cancel_playback_echo(frame: np.ndarray, captured_at: float | None = None) ->
     rate = parsed.get("playback_rate")
     if isinstance(rate, bool) or not isinstance(rate, (int, float)):
         rate = 1.0
+    lag_wall = settled_echo_lag(mic, samples, when, started, paused_playback_seconds(when), float(rate))
+    # WebRTC cancels a trailing echo best at 50-300 ms (VA-AEC-009). Only the lag
+    # beyond that window is removed by delaying the reference itself.
+    reference_shift = max(0, lag_wall - AEC_WEBRTC_TRAIL_SAMPLES)
+    _set_webrtc_trail(processor, lag_wall - reference_shift)
     reverse = render_block_at(
         samples,
         started,
-        when,
+        when - reference_shift / MIC_RENDER_RATE,
         len(mic),
         float(rate),
         paused_playback_seconds(when),
     )
+    echo_when = when - lag_wall / MIC_RENDER_RATE
     # Attribution signals for the estimator, measured on the full-gain
     # reference: what the speaker is emitting this frame, and how strongly the
     # raw mic block matches the reference at any plausible flight lag. The
@@ -993,12 +1291,15 @@ def cancel_playback_echo(frame: np.ndarray, captured_at: float | None = None) ->
         # cancel the person instead. Scale the reference to what comes out.
         reverse = np.rint(reverse * _duck_ratio).astype(np.int16)
     cleaned = process_echo_block(processor, mic, reverse)
-    if echo_over_cancels(mic, cleaned, _guard_reference(samples, started, when, len(mic), float(rate))):
+    guard_ref = _guard_reference(samples, started, echo_when, len(mic), float(rate))
+    if echo_over_cancels(mic, cleaned, guard_ref):
         # A fit that crushed the block removed energy the render reference
         # cannot explain: that is the person, not the echo. Keep the raw
         # block so the barge gate can still hear the interruption.
+        _last_residual_corr = 0.0
         _aec_observe(mic, mic, reverse, guarded=True)
         return mic
+    _last_residual_corr = echo_correlation(cleaned, guard_ref)
     _aec_observe(mic, cleaned, reverse)
     return cleaned
 
@@ -1035,6 +1336,8 @@ _acoustic_snapshot: dict = {}
 _last_ref_rms = 0.0
 _last_echo_corr = 0.0
 _last_mic_rms = 0.0
+# Correlation of the canceller's output with the reply reference: echo left behind.
+_last_residual_corr = 0.0
 
 
 def render_reference_connected() -> bool:
@@ -1969,7 +2272,7 @@ def duck_output_volume(state: "MicState") -> None:
     if 1.0 - gain < DUCK_MIN_ATTENUATION:
         log(f"stream duck skipped: gain {gain} is under the minimum attenuation")
         return
-    if state.echo_full_gain > 0.0 and state.echo_full_gain <= DUCK_AMBIENT_DOMINANCE * max(state.ambient_short, 40.0):
+    if state.echo_full_gain > 0.0 and state.echo_full_gain <= DUCK_AMBIENT_DOMINANCE * max(state.room.loud, 40.0):
         gain = (1.0 + gain) / 2.0
     if not write_stream_gain(gain):
         return
@@ -2410,10 +2713,11 @@ def command_grammar() -> dict:
 
 
 def is_wake_phrase(phrase: str, grammar: dict | None = None) -> bool:
-    """True when the phrase is exactly one grammar wake, ignoring trailing punctuation.
+    """True when the phrase is exactly one multi-word grammar wake, ignoring trailing punctuation.
 
-    The old check was a full match of hey/ok/hello Jarvis or Jarvis, then
-    spaces and . , ! ?. Words that are not in grammar["wake"] are not wakes.
+    A bare "Jarvis" is not a wake: Whisper repeats the prompt word on room noise
+    (2026-11-25: 19 background snippets held "Jarvis"). Single-word grammar wakes
+    are ignored here. "Hey Jarvis" still wakes.
     """
     grammar = grammar or command_grammar()
     body = re.sub(r"[\s.,!?]*$", "", phrase)
@@ -2421,9 +2725,7 @@ def is_wake_phrase(phrase: str, grammar: dict | None = None) -> bool:
         return False
     lowered = body.lower()
     for wake in grammar["wake"]:
-        if len(wake) == 1:
-            if lowered == wake[0]:
-                return True
+        if len(wake) < 2:
             continue
         pattern = r"[\s,]+".join(re.escape(word) for word in wake)
         if re.fullmatch(pattern, lowered):
@@ -2584,9 +2886,23 @@ def resume_tts_clips() -> None:
 
 
 def kill_tts_clips() -> None:
-    """Stop VoiceBox speech clips only. Leave the wake chime, which is a different file."""
-    for pid in _omp_vb_pids():
-        subprocess.run(["kill", "-9", pid], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    """Stop VoiceBox speech clips only. Leave the wake chime, which is a different file.
+
+    SIGTERM first so voice-play fades out over 30 ms; kill -9 mid-buffer was heard
+    as a screech when a reply stopped. Anything still alive after 400 ms (fade plus
+    the output buffer draining, measured 236 ms) is killed.
+    """
+    pids = _omp_vb_pids()
+    if not pids:
+        return
+    subprocess.run(["kill", "-TERM", *pids], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    deadline = time.monotonic() + 0.4
+    alive = [p for p in pids if pid_alive(int(p))]
+    while alive and time.monotonic() < deadline:
+        time.sleep(0.01)
+        alive = [p for p in alive if pid_alive(int(p))]
+    if alive:
+        subprocess.run(["kill", "-9", *alive], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 
 
 def bridge_session_file() -> Path | None:
@@ -3746,6 +4062,9 @@ class MicState:
     handy_ui_seen: bool = False
     last_speech_at: float = 0.0
     last_real_speech_at: float | None = None
+    # Set when a chunk flush reopens Handy: the pause that triggered it. The next
+    # frame re-anchors the end-of-take clock, so flush time never counts as silence.
+    end_clock_pause: float | None = None
     flushed_this_turn: bool = False
     cooldown_until: float = 0.0
     score_wake_blocked_until: float = 0.0
@@ -3769,14 +4088,11 @@ class MicState:
     # Rolling speaker-bleed floor while VoiceBox plays (~2.0s). A person talking over the
     # laptop speakers sits well above that floor; a wake-word hit on the TTS audio does not.
     tts_rms_floor: deque[float] = field(default_factory=lambda: deque(maxlen=25))
-    # Three-source estimates: quiet frames when nothing plays set the ambient
-    # level; the render reference gives the speaker's exact emission per frame,
-    # and the median raw-energy/reference ratio over echo-correlated frames
-    # calibrates the speaker-microphone coupling gain. Ducking rescales the
-    # expectation so the estimate never collapses (spec §2B).
-    ambient_short: float = 0.0
-    ambient_long: float = 0.0
-    ambient_spread: float = 0.0
+    # Room noise (spec 10): the rolling percentile model. The render reference
+    # gives the speaker's exact emission per frame, and the median raw-energy/
+    # reference ratio over echo-correlated frames calibrates the coupling gain.
+    # Ducking rescales the expectation so the estimate never collapses (spec §2B).
+    room: RoomNoiseModel = field(default_factory=RoomNoiseModel)
     echo_full_gain: float = 0.0
     near_end_last: float = 0.0
     echo_ratios: deque[float] = field(default_factory=lambda: deque(maxlen=ECHO_RATIO_WINDOW))
@@ -3797,7 +4113,8 @@ class MicState:
     tts_duck_target: int | None = None
     raw_oww: object | None = None
     last_tts_seen: float = -1e9
-    raw_frame: np.ndarray | None = None
+    # Raw-mic wake score, computed on every captured frame (see handle_captured_frame).
+    raw_wake_score: float = 0.0
     tts_duck_state: str = "normal"  # normal | ducked | restore_pending
     # Per-stream ducking (voice-play player): current VoiceBox stream gain,
     # None when the stream is at full gain.
@@ -3928,6 +4245,14 @@ class MicState:
             return str(slot.get(timeout=LOCAL_FALLBACK_WAIT_SECONDS))
         except Exception:
             return ""
+
+    def is_false_wake(self, text: str) -> bool:
+        """The first chunk after a wake with at most a couple of words and no command: nothing was said."""
+        return (
+            not self.flushed_this_turn
+            and len(_command_tokens(text)) <= FALSE_WAKE_MAX_WORDS
+            and match_command(text) is None
+        )
 
     def enter_dictating(self, reason: str, oww, vad) -> None:
         log(f"Wake triggered ({reason}) -> entering DICTATING")
@@ -4221,7 +4546,7 @@ class MicState:
                 # SNR over ambient, never a fixed absolute floor).
                 if _last_echo_corr >= AEC_CORRELATION_GUARD:
                     ratio = (
-                        max(0.0, _last_mic_rms - self.ambient_short)
+                        max(0.0, _last_mic_rms - self.room.babble)
                         / (_last_ref_rms * max(_duck_ratio, 0.01))
                     )
                     if self.echo_ratios:
@@ -4238,11 +4563,11 @@ class MicState:
                         else (1.0 - ECHO_ALPHA) * self.echo_ref_avg + ECHO_ALPHA * _last_ref_rms
                     )
                     self.echo_full_gain = gain * self.echo_ref_avg
-                    expected = gain * _last_ref_rms * _duck_ratio + self.ambient_short
+                    expected = gain * _last_ref_rms * _duck_ratio + self.room.babble
                     excess = _last_mic_rms - expected
                     self.near_end_last = (
                         excess
-                        if vad_score >= 0.55 and excess > max(self.ambient_short, NEAR_END_MARGIN_RMS)
+                        if vad_score >= 0.55 and excess > max(self.room.babble, NEAR_END_MARGIN_RMS)
                         else 0.0
                     )
                 else:
@@ -4251,37 +4576,35 @@ class MicState:
                     # possible bleed until a gain is measured.
                     self.near_end_last = 0.0
             else:
-                expected = self.echo_full_gain * _duck_ratio + self.ambient_short
+                expected = self.echo_full_gain * _duck_ratio + self.room.babble
                 excess = rms - expected
-                if vad_score >= 0.55 and excess > self.ambient_short:
+                if vad_score >= 0.55 and excess > self.room.babble:
                     # Energy clearly above the expected bleed+ambient mixture is
                     # the human, not the speaker (spec §2C: SNR vs ambient).
                     self.near_end_last = excess
-                elif excess <= AMBIENT_TRANSIENT_FACTOR * max(self.echo_full_gain, 40.0):
-                    norm = max(0.0, rms - self.ambient_short)
+                elif excess <= ECHO_TRANSIENT_FACTOR * max(self.echo_full_gain, 40.0):
+                    norm = max(0.0, rms - self.room.babble)
                     norm = norm / _duck_ratio if _duck_ratio > 0.0 else norm
                     self.echo_full_gain = (
                         norm
                         if self.echo_full_gain == 0.0
                         else (1.0 - ECHO_ALPHA) * self.echo_full_gain + ECHO_ALPHA * norm
                     )
-        elif vad_score < AMBIENT_SPEECH_VAD_GUARD and rms <= AMBIENT_TRANSIENT_FACTOR * max(self.ambient_short, 40.0):
-            if self.ambient_short == 0.0:
-                self.ambient_short = self.ambient_long = rms
-            else:
-                self.ambient_short += AMBIENT_ALPHA_SHORT * (rms - self.ambient_short)
-                self.ambient_long += AMBIENT_ALPHA_LONG * (rms - self.ambient_long)
-            self.ambient_spread = 0.5 * self.ambient_spread + 0.5 * abs(rms - self.ambient_short)
+        else:
+            # Nothing plays and the user is not dictating: every frame is room
+            # noise, speech-like or not. The percentiles keep one loud voice from
+            # becoming the room.
+            self.room.observe(rms)
         _acoustic_snapshot = self.acoustic_fields()
 
     def acoustic_fields(self) -> dict:
-        """Telemetry for the three estimators, in the §10 measurement format."""
-        confidence = 1.0 - min(1.0, self.ambient_spread / max(self.ambient_short, 1.0))
-        expected_mix = self.echo_full_gain * _duck_ratio + self.ambient_short
+        """Telemetry for the room and echo estimators, in the §10 measurement format."""
+        expected_mix = self.echo_full_gain * _duck_ratio + self.room.babble
         return {
-            "ambient_rms": round(self.ambient_short, 1),
-            "ambient_long_rms": round(self.ambient_long, 1),
-            "ambient_confidence": round(confidence, 2),
+            "ambient_rms": round(self.room.babble, 1),
+            "room_floor": round(self.room.floor, 1),
+            "room_babble": round(self.room.babble, 1),
+            "room_loud": round(self.room.loud, 1),
             "echo_rms_full_gain": round(self.echo_full_gain, 1),
             "echo_rms_current": round(self.echo_full_gain * _duck_ratio, 1),
             "near_end_rms": round(self.near_end_last, 1),
@@ -4305,7 +4628,7 @@ class MicState:
         if vad_score < AMBIENT_SPEECH_VAD_GUARD:
             return
         if self.echo_full_gain > 0.0:
-            expected = self.echo_full_gain * max(_duck_ratio, 0.01) + self.ambient_short
+            expected = self.echo_full_gain * max(_duck_ratio, 0.01) + self.room.babble
             if rms > expected:
                 self.dict_human_frames += 1
             else:
@@ -4391,9 +4714,8 @@ class MicState:
             # wake phrase scrubbed (forSpeech), so the speaker never says it;
             # tiny.en on bleed+voice misheard real stops (live 2026-11-21).
             wake_score = float(oww.predict(frame).get(wake_word, 0.0) or 0.0)
-            if self.raw_oww is not None and self.raw_frame is not None:
-                raw_score = float(self.raw_oww.predict(self.raw_frame).get(wake_word, 0.0) or 0.0)
-                wake_score = max(wake_score, raw_score)
+            if self.raw_oww is not None:
+                wake_score = max(wake_score, self.raw_wake_score)
             if wake_score >= 0.2:
                 log(f"Wake score over TTS {wake_score:.2f} rms={rms:.0f}")
             if wake_score >= min(wake_threshold, TTS_WAKE_THRESHOLD) and now >= self.score_wake_blocked_until:
@@ -4401,10 +4723,10 @@ class MicState:
                 if self.raw_oww is not None:
                     self.raw_oww.reset()
                 self.barge_stop(f"Wake word over TTS (score={wake_score:.2f}) -> stopping speech", "hey jarvis", wake_score=wake_score)
-                self.score_wake_blocked_until = time.monotonic() + DISMISS_WAKE_SECONDS
+                self.score_wake_blocked_until = time.monotonic() + TTS_STOP_WAKE_BLOCK_SECONDS
                 return True
             floor = sorted(self.tts_rms_floor)[len(self.tts_rms_floor) // 2] if self.tts_rms_floor else 0.0
-            gate = max(320.0, floor * 2.4)
+            gate = max(speech_floor_rms(self.room.babble), floor * 2.4)
             if self.on_headphones:
                 hot = vad_score >= 0.25 and rms >= 180.0
                 user_voice = hot
@@ -4428,12 +4750,20 @@ class MicState:
                     and _last_ref_rms >= ECHO_REF_ACTIVE_RMS
                     and len(self.echo_ratios) >= ECHO_RATIO_MIN_SAMPLES
                 )
+                # Echo the canceller left behind still matches the reply. That is
+                # the reply's own words, so it must not open a hold.
+                echo_left = (
+                    render_reference_connected()
+                    and _last_ref_rms >= ECHO_REF_ACTIVE_RMS
+                    and _last_residual_corr >= AEC_CORRELATION_GUARD
+                )
                 hot = (
                     vad_score >= 0.55
                     and rms >= gate
+                    and not echo_left
                     and (
                         not calibrated
-                        or self.near_end_last > max(self.ambient_short, NEAR_END_MARGIN_RMS)
+                        or self.near_end_last > max(self.room.babble, NEAR_END_MARGIN_RMS)
                     )
                 )
                 self.tts_loud_run = self.tts_loud_run + 1 if hot else 0
@@ -4649,9 +4979,8 @@ class MicState:
         self.tts_stop_silence = 0
         self.tts_pre_roll.clear()
 
-        # Path 1: Fast neural keyword spotter (with 3x gain normalization if mic signal is quiet)
-        boosted = np.clip(frame.astype(np.float32) * 3.0, -32768, 32767).astype(np.int16) if rms < 1200 else frame
-        preds = oww.predict(boosted)
+        # Path 1: Fast neural keyword spotter, scored on the frame as captured.
+        preds = oww.predict(frame)
         score = float(preds.get(wake_word, 0.0))
         if score >= wake_threshold:
             if now < self.score_wake_blocked_until:
@@ -4686,8 +5015,10 @@ class MicState:
                     self.idle_silence_frames = 0
                     if 5 <= n_frames <= 42 and float(np.max(np.abs(audio_i16))) >= RMS_IDLE_UTTERANCE:
                         audio_f32 = clip_for_whisper(audio_i16.astype(np.float32) / 32768.0, 6.0)
-                        prompt = "Hey Jarvis, Jarvis, send prompt, prompt this, submit prompt, scratch that, undo that, clear draft."
-                        if not self.kick_whisper(jobs, "idle_verify", audio_f32, prompt):
+                        prompt = "send prompt, prompt this, submit prompt, scratch that, undo that, clear draft."
+                        if not speaker_admits(audio_f32):
+                            log("Speaker gate dropped idle clip (not the enrolled user)")
+                        elif not self.kick_whisper(jobs, "idle_verify", audio_f32, prompt):
                             held = self.hold_idle_utterance(audio_f32, prompt)
                             log(f"whisper busy; {held} idle utterance")
 
@@ -4695,6 +5026,11 @@ class MicState:
 
     def handle_dictating_frame(self, frame, now, rms, vad_score, is_speech, oww, vad, pause_seconds, idle_timeout_seconds, jobs) -> bool:
         """One DICTATING mic frame. True means skip the rest of this iteration."""
+        if self.end_clock_pause is not None:
+            # First frame after a flush: transcribing and delivering blocked the loop
+            # (~3 s live), and that time must not close the take (7.0 s / 5.1 s on 2026-11-25).
+            self.last_real_speech_at = now - self.end_clock_pause
+            self.end_clock_pause = None
         # Quitting Handy, or closing its window, must not launch it again.
         # Skip the first 1.5s so the window we just opened can appear.
         fn_down = False if handy_file_mode() else fn_held()
@@ -4768,7 +5104,9 @@ class MicState:
         # Headphones sit close to the mouth, so a quiet or slow phrase is
         # still speech. The room-mic gate (vad 0.40 / rms 320) drops those
         # frames, the 5s clock starts, and the rest of the sentence is cut.
-        heard_speech = is_speech or (self.on_headphones and (vad_score >= 0.15 or rms >= 30.0))
+        heard_speech = is_speech or (
+            self.on_headphones and vad_score >= 0.15 and rms >= SNR_FACTOR * self.room.babble
+        )
         if heard_speech:
             self.count_dictation_frame(rms, vad_score)
             if not self.speech_seen_in_chunk:
@@ -4797,7 +5135,9 @@ class MicState:
                     self.checked_fast_cmd = True
                     tail_i16 = np.concatenate(list(self.dict_tail_frames))
                     tail_f32 = clip_for_whisper(tail_i16.astype(np.float32) / 32768.0, 6.0)
-                    if not self.kick_whisper(jobs, 
+                    if not speaker_admits(tail_f32):
+                        log("Speaker gate dropped fast-command tail (not the enrolled user)")
+                    elif not self.kick_whisper(jobs,
                         "fast_cmd",
                         tail_f32,
                         "send prompt, prompt this, submit prompt, pause listening, cancel that, scratch that, undo that, clear draft, scroll up, scroll down.",
@@ -4822,15 +5162,19 @@ class MicState:
                     if row is not None:
                         self.last_history_id, transcript = row
                         log(f"Handy transcribed chunk #{self.last_history_id}: {transcript!r}")
-                        # Wait 260ms so Handy's native Cmd+V paste (229ms) finishes before OMP deduplicates & updates editor
-                        time.sleep(0.26)
-                        dispatch_started = time.monotonic()
-                        outcome = dispatch_transcript(transcript)
-                        self.dispatch_s = time.monotonic() - dispatch_started
-                        action = outcome.get("action", "appended")
-                        log(f"Transcript outcome: {action}")
-                        if outcome.get("draft"):
-                            log(f"Transcript draft: {outcome.get('draft')!r}")
+                        if self.is_false_wake(transcript):
+                            log(f"false wake discarded: first chunk {transcript!r} is not a command")
+                            action = "false_wake"
+                        else:
+                            # Wait 260ms so Handy's native Cmd+V paste (229ms) finishes before OMP deduplicates & updates editor
+                            time.sleep(0.26)
+                            dispatch_started = time.monotonic()
+                            outcome = dispatch_transcript(transcript)
+                            self.dispatch_s = time.monotonic() - dispatch_started
+                            action = outcome.get("action", "appended")
+                            log(f"Transcript outcome: {action}")
+                            if outcome.get("draft"):
+                                log(f"Transcript draft: {outcome.get('draft')!r}")
                     else:
                         # Handy was closed or its recording was cancelled. Keep any words we already
                         # buffered, then go idle. Do not toggle Handy back on.
@@ -4842,14 +5186,18 @@ class MicState:
                                 f"{self.dict_echo_frames} echo frames"
                             )
                             fallback_txt = ""
-                        if fallback_txt:
+                        if (fallback_txt or handy_file_mode()) and self.is_false_wake(fallback_txt):
+                            log(f"false wake discarded: first chunk {fallback_txt!r} is not a command")
+                            action = "false_wake"
+                        elif fallback_txt:
                             log(f"Handy row missing (stopped externally); kept local transcript: {fallback_txt!r}")
                             dispatch_started = time.monotonic()
                             dispatch_transcript(fallback_txt)
                             self.dispatch_s = time.monotonic() - dispatch_started
+                            action = "handy_stopped"
                         else:
                             log("Handy row missing (stopped externally); nothing to keep")
-                        action = "handy_stopped"
+                            action = "handy_stopped"
                     log(
                         f"Turn {self.turn_seq} metrics: wake->flush {self.flush_mono - self.wake_mono:.2f}s "
                         f"asr {self.asr_s:.2f}s dispatch "
@@ -4879,6 +5227,10 @@ class MicState:
                         self.cooldown_until = self.chunk_started_at + 0.25
                         write_status(self.state, {"last_action": action, "turn": self.turn_metrics()})
                         log(f"Draft {action} -> continuing DICTATING for replacement chunk...")
+                    elif action == "false_wake":
+                        if not handy_file_mode():
+                            handy_cancel()
+                        self.transition_to_idle("false_wake", SOUND_CANCEL, oww, vad, cooldown=IDLE_TIMEOUT_COOLDOWN_SECONDS)
                     elif action in ("cancelled", "handy_stopped"):
                         self.transition_to_idle(
                             action,
@@ -4898,6 +5250,7 @@ class MicState:
                         self.speech_seen_in_chunk = False
                         self.chunk_started_at = now
                         self.last_speech_at = self.chunk_started_at
+                        self.end_clock_pause = 8.0 if self.on_headphones else pause_seconds
                         self.cooldown_until = self.chunk_started_at + 0.25
                         write_status(self.state, {"last_action": action, "turn": self.turn_metrics()})
                         self.flushed_this_turn = True
@@ -4905,9 +5258,10 @@ class MicState:
             else:
                 flush_after = 8.0 if self.on_headphones else pause_seconds
                 end_after = max(END_SILENCE_SECONDS, flush_after + 1.0)
-                silent_for = None if self.last_real_speech_at is None else now - self.last_real_speech_at
-                if self.flushed_this_turn and silent_for is not None and silent_for >= end_after:
-                    log(f"{silent_for:.1f}s of silence after the last chunk -> closing Handy & returning to IDLE")
+                speech_at = self.chunk_started_at if self.last_real_speech_at is None else self.last_real_speech_at
+                silent_for = now - speech_at
+                if silent_for >= end_after:
+                    log(f"{silent_for:.1f}s without speech -> closing Handy & returning to IDLE")
                     if not handy_file_mode():
                         handy_cancel()
                     self.transition_to_idle("silence_end", SOUND_PAUSE, oww, vad, cooldown=IDLE_TIMEOUT_COOLDOWN_SECONDS)
@@ -5201,23 +5555,24 @@ def handle_captured_frame(
     """One captured block. The microphone and the fixture source both call this."""
     refresh_render_reference()
     raw = np.asarray(frame)
-    mic.raw_frame = raw
+    if mic.raw_oww is not None:
+        # Fed on every frame, not only while VoiceBox plays: a model that starts cold at the
+        # first reply frame misses a wake phrase said at that moment.
+        mic.raw_wake_score = float(mic.raw_oww.predict(raw).get(wake_word, 0.0) or 0.0)
     frame = cancel_playback_echo(raw, captured_at)
     publish_listening(mic)
     now = time.monotonic()
     if now < mic.cooldown_until:
         # The tail of "cancel that" must not open a new utterance. A wake
         # score still does: the phrase is often shorter than this window.
-        rms = float(np.sqrt(np.mean(frame.astype(np.float32) ** 2)))
-        boosted = np.clip(frame.astype(np.float32) * 3.0, -32768, 32767).astype(np.int16) if rms < 1200 else frame
-        preds = oww.predict(boosted)
+        preds = oww.predict(frame)
         score = float(preds.get(wake_word, 0.0) or 0.0)
         if mic.state == "IDLE" and score >= wake_threshold and now >= mic.score_wake_blocked_until:
             mic.enter_dictating(f"openWakeWord score={score:.2f} during cooldown", oww, vad)
         return
     rms = float(np.sqrt(np.mean(frame.astype(np.float32) ** 2)))
     vad_score = float(vad.predict(frame))
-    is_speech = (vad_score >= vad_threshold) or (rms >= RMS_SPEECH_FLOOR)
+    is_speech = vad_score >= vad_threshold and rms >= speech_floor_rms(mic.room.babble)
     polled = mic.take_whisper()
     if polled:
         heard_kind, heard = polled
@@ -5664,8 +6019,12 @@ def main() -> int:
     p_hook.add_argument("args", nargs="*", help="Optional transcript args from Handy")
 
     sub.add_parser("barge-in", help="Immediately silence VoiceBox playback")
+    p_enroll = sub.add_parser("enroll", help="Record or load your voice to enroll the speaker gate")
+    p_enroll.add_argument("--from-wavs", nargs="+", metavar="WAV", help="16 kHz mono 16-bit WAV clips instead of the mic")
 
     args = parser.parse_args()
+    if args.subcommand == "enroll":
+        return cmd_enroll(args.from_wavs)
     if args.subcommand == "handy-hook":
         ctrl = json.loads(STATUS_FILE.read_text(encoding="utf-8")) if STATUS_FILE.exists() else {"state": "STOPPED"}
         if ctrl.get("state") == "DICTATING":

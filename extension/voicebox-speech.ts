@@ -111,7 +111,7 @@ function tokenMatches(candidate: string, expected: string): boolean {
 
 export interface BridgeHandlers {
   status: () => Record<string, unknown>;
-  transcript: (text: string, wake: boolean) => Record<string, unknown>;
+  transcript: (text: string, wake: boolean, literal?: boolean) => Record<string, unknown>;
   takeover: () => Record<string, unknown>;
   bargeIn: (body: string) => Record<string, unknown>;
 }
@@ -159,11 +159,12 @@ export function createBridgeServer(handlers: BridgeHandlers, token: string): htt
     if (req.method === "POST" && req.url === "/transcript") {
       readBody(req, (body) => {
         try {
-          const parsed = JSON.parse(body || "{}") as { text?: unknown; wake?: unknown };
+          const parsed = JSON.parse(body || "{}") as { text?: unknown; wake?: unknown; literal?: unknown };
           const text = typeof parsed.text === "string" ? parsed.text : "";
           const wake = Boolean(parsed.wake);
+          const literal = parsed.literal === true;
           // The controller treats a reply without ok:true as a failed post and pastes the text itself.
-          sendJson(200, { ok: true, ...handlers.transcript(text, wake) });
+          sendJson(200, { ok: true, ...handlers.transcript(text, wake, literal) });
         } catch (err) {
           sendJson(400, { ok: false, error: String(err) });
         }
@@ -483,7 +484,9 @@ export function parseVoiceTranscript(
   rawTranscript: string,
   currentDraft: string,
   previousDraft?: string,
-  opts?: { wakeActive?: boolean },
+  // literal: the controller already decided this text is dictation (an app-switch
+  // phrase whose app does not exist), so command matching must not drop it.
+  opts?: { wakeActive?: boolean; literal?: boolean },
 ): { result: TranscriptAction; nextEditorText: string; submitText?: string } {
   const baseDraft = deduplicateHandyPaste(currentDraft, rawTranscript);
   const cleaned = rawTranscript.replace(/\s+/g, " ").trim();
@@ -494,7 +497,7 @@ export function parseVoiceTranscript(
     };
   }
 
-  const command = matchCommand(cleaned);
+  const command = opts?.literal ? null : matchCommand(cleaned);
   if (command && ACTUATOR_ACTIONS[command.action] === true) {
     // The controller's actuator already ran this; the draft keeps what was typed.
     return { result: { action: "noop", draft: baseDraft }, nextEditorText: baseDraft };
@@ -1572,13 +1575,13 @@ export default function voiceboxSpeech(pi: {
   const bridgeToken = newBridgeToken();
   let lastWakeAt = 0;
 
-  const applyTranscript = (text: string, wake: boolean): TranscriptAction => {
+  const applyTranscript = (text: string, wake: boolean, literal = false): TranscriptAction => {
     if (wake) lastWakeAt = Date.now();
     const wakeActive = wake || Date.now() - lastWakeAt <= WAKE_GATE_MS;
     const currentDraft = latestCtx?.ui?.getEditorText?.() ?? "";
     const baseDraft = deduplicateHandyPaste(currentDraft, text);
     const prevDraft = draftHistory.length > 0 ? draftHistory[draftHistory.length - 1] : "";
-    const { result, nextEditorText, submitText } = parseVoiceTranscript(text, currentDraft, prevDraft, { wakeActive });
+    const { result, nextEditorText, submitText } = parseVoiceTranscript(text, currentDraft, prevDraft, { wakeActive, literal });
     if (result.action === "appended") {
       draftHistory.push(baseDraft);
       if (draftHistory.length > 30) draftHistory.shift();
@@ -1629,7 +1632,7 @@ export default function voiceboxSpeech(pi: {
             draftLength: draft.length,
           };
         },
-        transcript: (text, wake) => applyTranscript(text, wake),
+        transcript: (text, wake, literal) => applyTranscript(text, wake, literal),
         takeover: () => {
           bargeIn();
           if (server) {
