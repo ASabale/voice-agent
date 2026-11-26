@@ -5170,8 +5170,8 @@ class MicState:
                 silence_dur = now - self.last_speech_at
                 flush_after = 8.0 if self.on_headphones else pause_seconds
                 # Smart Turn at the silence onset, re-checked while silence continues.
-                # A complete turn flushes and ends the take; an incomplete one keeps
-                # listening until the safety cap.
+                # A complete turn flushes now and the take stays open; an incomplete
+                # one waits for the pause flush and the safety cap.
                 if silence_dur >= SMART_TURN_ONSET_SECONDS and (now - self.turn_checked_at) >= SMART_TURN_RECHECK_SECONDS:
                     self.turn_checked_at = now
                     p_complete = smart_turn_probability(self.dict_speech_frames)
