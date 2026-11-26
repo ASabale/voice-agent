@@ -33,6 +33,22 @@ def ensure_wake_models():
 
 
 @pytest.fixture(autouse=True)
+def stub_smart_turn(request, monkeypatch):
+    """Synthetic take audio must not decide end-of-turn. Only `real_smart_turn` tests run the model."""
+    import importlib
+    import sys
+    from pathlib import Path
+
+    if "real_smart_turn" in request.keywords:
+        return
+    bin_dir = str(Path(__file__).resolve().parents[1] / "bin")
+    if bin_dir not in sys.path:
+        sys.path.insert(0, bin_dir)
+    smart_turn = importlib.import_module("smart_turn")
+    monkeypatch.setattr(smart_turn, "endpoint_probability", lambda audio: 0.0)
+
+
+@pytest.fixture(autouse=True)
 def isolated_state_dir(monkeypatch, tmp_path):
     """Tests must not read the live ~/.local/state/omp-voice.
 

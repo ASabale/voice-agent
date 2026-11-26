@@ -129,6 +129,29 @@ FAST_COMMAND_SILENCE_SECONDS = 1.5
 # Total silence after the last word that ends a dictation take. The chunk
 # already flushed at pause_seconds, so ending here loses nothing.
 END_SILENCE_SECONDS = 5.0
+# Smart Turn (bin/smart_turn.py) decides when a take is complete at each silence onset.
+# The take ends when Smart Turn says it is complete at a silence onset. Otherwise the
+# chunk still flushes at the pause and END_SILENCE closes the take as the safety cap.
+SMART_TURN_ONSET_SECONDS = 0.3
+SMART_TURN_RECHECK_SECONDS = 0.3
+SMART_TURN_COMPLETE_THRESHOLD = 0.5
+
+
+def smart_turn_probability(frames: list[np.ndarray]) -> float:
+    """P(turn complete) for the take so far; the last 8 s are scored by smart_turn.
+
+    A failed model call reports 0.0, so the take keeps listening and the safety cap still flushes.
+    """
+    if not frames:
+        return 0.0
+    try:
+        import smart_turn
+
+        audio = np.concatenate(frames[-(smart_turn.WINDOW_SECONDS * 50 + 1):]).astype(np.float32) / 32768.0
+        return smart_turn.endpoint_probability(audio)
+    except Exception as exc:
+        log_once("smart-turn", f"Smart Turn unavailable: {exc}")
+        return 0.0
 HANDY_UI_GRACE_SECONDS = 1.5
 HANDY_UI_POLL_SECONDS = 1.0
 MANUAL_HANDY_POLL_SECONDS = 1.0
@@ -1338,6 +1361,18 @@ _last_echo_corr = 0.0
 _last_mic_rms = 0.0
 # Correlation of the canceller's output with the reply reference: echo left behind.
 _last_residual_corr = 0.0
+
+
+def echo_left_blocks_hold(residual_corr: float, ref_rms: float, raw_wake_score: float) -> bool:
+    """True when the canceller's residual is the reply's own words, so it must not open a hold.
+
+    A residual that matches the reply is echo the canceller missed. A frame that also scores
+    as the wake phrase on the raw mic is the person: the wake word is not reply text, and a
+    residual correlation there is near-end speech sharing the render's spectrum.
+    """
+    if raw_wake_score >= TTS_WAKE_THRESHOLD:
+        return False
+    return render_reference_connected() and ref_rms >= ECHO_REF_ACTIVE_RMS and residual_corr >= AEC_CORRELATION_GUARD
 
 
 def render_reference_connected() -> bool:
@@ -2793,6 +2828,11 @@ def match_command(raw: str, grammar: dict | None = None) -> dict | None:
     """
     grammar = grammar or command_grammar()
     tokens = _command_tokens(raw)
+    # Handy mishears "send that" as "send the" when the chunk is only that
+    # phrase. The alias is whole-chunk only: "send the" inside a longer
+    # sentence stays dictation.
+    if tokens == ["send", "the"]:
+        tokens = ["send", "that"]
     best: dict | None = None
     for start in range(len(tokens)):
         span = tokens[start:]
@@ -4080,6 +4120,8 @@ class MicState:
     tts_stop_silence: int = 0
     idle_in_speech: bool = False
     idle_silence_frames: int = 0
+    turn_done: bool = False
+    turn_checked_at: float = 0.0
     checked_fast_cmd: bool = False
     pending_fast_flush: bool = False
     on_headphones: bool = False
@@ -4752,11 +4794,7 @@ class MicState:
                 )
                 # Echo the canceller left behind still matches the reply. That is
                 # the reply's own words, so it must not open a hold.
-                echo_left = (
-                    render_reference_connected()
-                    and _last_ref_rms >= ECHO_REF_ACTIVE_RMS
-                    and _last_residual_corr >= AEC_CORRELATION_GUARD
-                )
+                echo_left = echo_left_blocks_hold(_last_residual_corr, _last_ref_rms, self.raw_wake_score)
                 hot = (
                     vad_score >= 0.55
                     and rms >= gate
@@ -5113,6 +5151,7 @@ class MicState:
                 log(f"Speech started in chunk (vad={vad_score:.2f}, rms={rms:.0f})")
             self.speech_seen_in_chunk = True
             self.last_speech_at = now
+            self.turn_done = False
             self.last_real_speech_at = now
             self.checked_fast_cmd = False
             self.dict_tail_frames.append(frame.copy())
@@ -5998,6 +6037,87 @@ def cmd_start_bg(args: argparse.Namespace) -> int:
     return 1
 
 
+WAKE_WORD_NAME = "hey_jarvis"
+FRAME_SAMPLES = 1280
+WAKE_VERIFIER_PATH = Path.home() / ".local" / "share" / "omp-voice" / "wake-verifier-hey_jarvis.pkl"
+WAKE_VERIFIER_THRESHOLD = 0.3
+WAKE_PEAK_SCORE = 0.8
+WAKE_NEGATIVE_MAX_SCORE = 0.05
+
+
+def read_wav_pcm(path: Path) -> np.ndarray:
+    """Mono 16 kHz 16-bit WAV samples as int16."""
+    import wave
+
+    with wave.open(str(path)) as handle:
+        return np.frombuffer(handle.readframes(handle.getnframes()), dtype=np.int16).copy()
+
+
+def write_wav_pcm(path: Path, samples: np.ndarray) -> None:
+    import wave
+
+    with wave.open(str(path), "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(SPEAKER_SAMPLE_RATE)
+        handle.writeframes(np.asarray(samples, dtype=np.int16).tobytes())
+
+
+def cmd_train_wake(wav_paths: list[str], out: Path = WAKE_VERIFIER_PATH) -> int:
+    """Train the openWakeWord custom verifier on the user's own recordings.
+
+    Positives are 2 s windows ending at each strong "Hey Jarvis" peak. Negatives are 2 s
+    windows where the wake model scores nothing, from the same recordings (room, user,
+    and reply audio without the wake). Clips go to a temp dir, then train_custom_verifier.
+    """
+    import tempfile
+
+    from openwakeword.custom_verifier_model import train_custom_verifier
+    from openwakeword.model import Model
+
+    ensure_wake_models()
+    model = Model(wakeword_models=[WAKE_WORD_NAME], inference_framework="onnx")
+    positives: list[np.ndarray] = []
+    negatives: list[np.ndarray] = []
+    clip = SPEAKER_SAMPLE_RATE * 2
+    for wav in wav_paths:
+        pcm = read_wav_pcm(Path(wav))
+        scores = []
+        for index in range(len(pcm) // FRAME_SAMPLES):
+            frame = pcm[index * FRAME_SAMPLES : (index + 1) * FRAME_SAMPLES]
+            scores.append(float(model.predict(frame).get(WAKE_WORD_NAME, 0.0) or 0.0))
+        scores_arr = np.asarray(scores)
+        peaks = [
+            i
+            for i in range(len(scores_arr))
+            if scores_arr[i] >= WAKE_PEAK_SCORE and scores_arr[i] == scores_arr[max(0, i - 6) : i + 7].max()
+        ]
+        for peak in peaks:
+            end = (peak + 1) * FRAME_SAMPLES + SPEAKER_SAMPLE_RATE // 2
+            positives.append(pcm[max(0, end - clip) : end])
+        for start in range(0, len(pcm) - clip, clip):
+            window_frames = range(start // FRAME_SAMPLES, (start + clip) // FRAME_SAMPLES)
+            if max(scores_arr[i] for i in window_frames if i < len(scores_arr)) <= WAKE_NEGATIVE_MAX_SCORE:
+                negatives.append(pcm[start : start + clip])
+        print(f"{wav}: {len(peaks)} positive peaks, {len(negatives)} negative windows so far")
+    if not positives or not negatives:
+        raise SystemExit("need both positive peaks and negative windows")
+    with tempfile.TemporaryDirectory() as tmp:
+        pos_paths, neg_paths = [], []
+        for kind, clips, paths in (("pos", positives, pos_paths), ("neg", negatives, neg_paths)):
+            for n, samples in enumerate(clips):
+                path = Path(tmp) / f"{kind}-{n:04d}.wav"
+                write_wav_pcm(path, samples)
+                paths.append(str(path))
+        out.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        import openwakeword
+
+        hey_jarvis_onnx = Path(openwakeword.__file__).parent / "resources" / "models" / "hey_jarvis_v0.1.onnx"
+        train_custom_verifier(pos_paths, neg_paths, str(out), str(hey_jarvis_onnx), inference_framework="onnx")
+    print(f"trained {len(positives)} positive / {len(negatives)} negative -> {out}")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="OMP Hands-Free Voice Controller")
     sub = parser.add_subparsers(dest="subcommand")
@@ -6021,8 +6141,12 @@ def main() -> int:
     sub.add_parser("barge-in", help="Immediately silence VoiceBox playback")
     p_enroll = sub.add_parser("enroll", help="Record or load your voice to enroll the speaker gate")
     p_enroll.add_argument("--from-wavs", nargs="+", metavar="WAV", help="16 kHz mono 16-bit WAV clips instead of the mic")
+    p_train = sub.add_parser("train-wake", help="Train the wake custom verifier from 16 kHz mono WAV recordings")
+    p_train.add_argument("wavs", nargs="+", metavar="WAV")
 
     args = parser.parse_args()
+    if args.subcommand == "train-wake":
+        return cmd_train_wake(args.wavs)
     if args.subcommand == "enroll":
         return cmd_enroll(args.from_wavs)
     if args.subcommand == "handy-hook":

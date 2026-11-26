@@ -1,6 +1,6 @@
 # 11 — Replace hand-built voice stages with existing components
 
-Status: open 2026-11-25. Research: docs/research/voice-stack-components.md.
+Status: open 2026-11-25. 2026-11-26: T2 done; T1 root cause not reproduced (regression test added); 11b verifier not trained; 11c model vendored, controller wiring not done.
 Issue 10 (ambient-adaptive gates) is a stopgap; this plan removes most of its thresholds.
 
 Goal: just talk and get work done — fast, reliable, no false wakes, takes that end, replies only interrupted by the user.
