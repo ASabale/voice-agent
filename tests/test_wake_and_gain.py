@@ -743,7 +743,7 @@ def test_dictation_idle_timeout_cancels_handy_without_calling_it(monkeypatch: py
     assert heard.speech_seen_in_chunk is True
     assert cancelled == 0
 
-    expired = tick(6.0, False)  # past END_SILENCE_SECONDS with no speech: the take ends
+    expired = tick(controller.END_SILENCE_SECONDS + 1.0, False)  # past END_SILENCE_SECONDS with no speech: the take ends
     assert expired.state == "IDLE"
     assert cancelled == 1
     assert cues == [controller.SOUND_PAUSE]

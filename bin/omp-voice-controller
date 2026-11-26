@@ -128,12 +128,10 @@ IDLE_TIMEOUT_SECONDS = 15.0
 FAST_COMMAND_SILENCE_SECONDS = 1.5
 # Total silence after the last word that ends a dictation take. The chunk
 # already flushed at pause_seconds, so ending here loses nothing.
-END_SILENCE_SECONDS = 5.0
-# Smart Turn (bin/smart_turn.py) decides when a take is complete at each silence onset.
-# The take ends when Smart Turn says it is complete at a silence onset. Otherwise the
-# chunk still flushes at the pause and END_SILENCE closes the take as the safety cap.
-SMART_TURN_ONSET_SECONDS = 0.3
-SMART_TURN_RECHECK_SECONDS = 0.3
+END_SILENCE_SECONDS = 8.0     # take closes after this much silence when the last sentence was finished
+END_SILENCE_UNFINISHED_SECONDS = 15.0  # Smart Turn heard an unfinished sentence: wait longer
+# Smart Turn (bin/smart_turn.py) runs once at each pause flush; its verdict picks
+# which of the two end-silence caps above closes the take.
 SMART_TURN_COMPLETE_THRESHOLD = 0.5
 
 
@@ -4125,8 +4123,7 @@ class MicState:
     tts_stop_silence: int = 0
     idle_in_speech: bool = False
     idle_silence_frames: int = 0
-    turn_done: bool = False
-    turn_checked_at: float = 0.0
+    turn_done: bool = True  # no unfinished sentence pending; speech clears it, the flush verdict sets it
     checked_fast_cmd: bool = False
     pending_fast_flush: bool = False
     on_headphones: bool = False
@@ -4453,6 +4450,7 @@ class MicState:
         self.dict_tail_frames.clear()
         self.dict_speech_frames.clear()
         self.speech_seen_in_chunk = False
+        self.turn_done = True
         self.cooldown_until = time.monotonic() + cooldown
         write_status(self.state, {"last_action": action, "turn": self.turn_metrics()})
 
@@ -5169,16 +5167,13 @@ class MicState:
                     self.dict_speech_frames.append(frame.copy())
                 silence_dur = now - self.last_speech_at
                 flush_after = 8.0 if self.on_headphones else pause_seconds
-                # Smart Turn at the silence onset, re-checked while silence continues.
-                # A complete turn flushes now and the take stays open; an incomplete
-                # one waits for the pause flush and the safety cap.
-                if silence_dur >= SMART_TURN_ONSET_SECONDS and (now - self.turn_checked_at) >= SMART_TURN_RECHECK_SECONDS:
-                    self.turn_checked_at = now
+                should_flush = silence_dur >= flush_after
+                if should_flush:
+                    # Smart Turn never flushes early (each flush restarts Handy and
+                    # drops words); it only decides how long the take stays open after.
                     p_complete = smart_turn_probability(self.dict_speech_frames)
-                    log(f"Smart Turn P(complete)={p_complete:.2f} after {silence_dur:.2f}s silence")
-                    if p_complete >= SMART_TURN_COMPLETE_THRESHOLD:
-                        self.turn_done = True
-                should_flush = self.turn_done or silence_dur >= flush_after
+                    self.turn_done = p_complete >= SMART_TURN_COMPLETE_THRESHOLD
+                    log(f"Smart Turn P(complete)={p_complete:.2f} at the pause flush")
 
                 if not should_flush and self.pending_fast_flush and silence_dur >= FAST_COMMAND_SILENCE_SECONDS:
                     log(f"Fast command phrase detected after {silence_dur:.1f}s silence -> flushing now")
@@ -5310,7 +5305,8 @@ class MicState:
                         log("Continuing DICTATING for next chunk...")
             else:
                 flush_after = 8.0 if self.on_headphones else pause_seconds
-                end_after = max(END_SILENCE_SECONDS, flush_after + 1.0)
+                end_silence = END_SILENCE_SECONDS if self.turn_done else END_SILENCE_UNFINISHED_SECONDS
+                end_after = max(end_silence, flush_after + 1.0)
                 speech_at = self.chunk_started_at if self.last_real_speech_at is None else self.last_real_speech_at
                 silent_for = now - speech_at
                 if silent_for >= end_after:

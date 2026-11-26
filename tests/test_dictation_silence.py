@@ -71,45 +71,36 @@ def _run(feed, start: float, seconds: float, speech: bool) -> float:
     return now
 
 
-def test_complete_turn_flushes_at_the_silence_onset_and_keeps_listening(rig) -> None:
-    """A finished sentence is delivered within a second; the take stays open for the next one."""
+def test_a_short_pause_never_flushes_even_when_the_sentence_sounds_finished(rig) -> None:
+    """Early flushes restart Handy and drop words, so Smart Turn never flushes before the pause."""
     mic, idles, feed, turn = rig
     turn["p"] = 0.9
     now = _run(feed, 0.0, 1.0, True)
     _run(feed, now, 1.0, False)
-    assert mic.flushed_this_turn is True
+    assert mic.flushed_this_turn is False
     assert idles == []
 
 
-def test_incomplete_turn_flushes_the_pause_but_keeps_the_take_open(rig) -> None:
+def test_a_finished_sentence_closes_the_take_at_the_end_cap(rig) -> None:
     mic, idles, feed, turn = rig
-    turn["p"] = 0.1
+    turn["p"] = 0.9
     now = _run(feed, 0.0, 1.0, True)
-    _run(feed, now, 3.0, False)
+    now = _run(feed, now, controller.END_SILENCE_SECONDS - 0.5, False)
     assert mic.flushed_this_turn is True
     assert idles == []
-
-
-def test_safety_cap_ends_an_incomplete_take(rig) -> None:
-    mic, idles, feed, turn = rig
-    turn["p"] = 0.1
-    now = _run(feed, 0.0, 1.0, True)
-    _run(feed, now, END_CAP + 0.5, False)
+    _run(feed, now, 1.0, False)
     assert idles == ["silence_end"]
 
 
-def test_speech_after_an_incomplete_check_clears_the_turn(rig) -> None:
+def test_an_unfinished_sentence_keeps_the_take_open_longer(rig) -> None:
+    """A thinking pause after 'because...' does not close the take at the normal cap."""
     mic, idles, feed, turn = rig
     turn["p"] = 0.1
     now = _run(feed, 0.0, 1.0, True)
-    now = _run(feed, now, 1.0, False)
-    assert mic.flushed_this_turn is False
-    turn["p"] = 0.9
-    now = _run(feed, now, 1.0, True)
-    assert mic.turn_done is False
-    _run(feed, now, 0.6, False)
-    assert mic.flushed_this_turn is True
+    now = _run(feed, now, controller.END_SILENCE_SECONDS + 1.0, False)
     assert idles == []
+    _run(feed, now, controller.END_SILENCE_UNFINISHED_SECONDS - controller.END_SILENCE_SECONDS, False)
+    assert idles == ["silence_end"]
 
 
 def test_a_slow_flush_does_not_eat_the_listening_window(rig) -> None:
