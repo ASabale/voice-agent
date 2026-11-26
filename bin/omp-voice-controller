@@ -3734,6 +3734,7 @@ def dispatch_transcript(text: str, wake: bool = True) -> dict:
         return {"action": "scrolled", "draft": ""}
 
     matched_now = match_command(original)
+    literal = False
     if matched_now and matched_now["action"] in ACTUATOR_ACTIONS:
         app: str | None = None
         if matched_now["action"] == "switch_to_app":
@@ -3743,6 +3744,7 @@ def dispatch_transcript(text: str, wake: bool = True) -> dict:
                 # that happens to look like a switch, so keep the words.
                 note_unmatched_command(original, "app_not_found")
                 matched_now = None
+                literal = True
         if matched_now:
             ok = ACTUATOR.perform(matched_now["action"], app=app)
             log(f"Actuator {matched_now['action']} from {original!r} (ok={ok})")
@@ -3803,7 +3805,10 @@ def dispatch_transcript(text: str, wake: bool = True) -> dict:
         if status.get("version", 1) >= 2:
             aside = _command_leaves_hold(text)
             payload = text if aside else _with_undelivered(text)
-            resp = bridge_request("/transcript", method="POST", body={"text": payload, "wake": wake}, base=base)
+            body = {"text": payload, "wake": wake}
+            if literal:
+                body["literal"] = True
+            resp = bridge_request("/transcript", method="POST", body=body, base=base)
             if resp and resp.get("ok"):
                 cleared = match_command(text)
                 if not aside or (cleared and cleared["action"] == "cleared"):
@@ -5164,7 +5169,16 @@ class MicState:
                     self.dict_speech_frames.append(frame.copy())
                 silence_dur = now - self.last_speech_at
                 flush_after = 8.0 if self.on_headphones else pause_seconds
-                should_flush = silence_dur >= flush_after
+                # Smart Turn at the silence onset, re-checked while silence continues.
+                # A complete turn flushes and ends the take; an incomplete one keeps
+                # listening until the safety cap.
+                if silence_dur >= SMART_TURN_ONSET_SECONDS and (now - self.turn_checked_at) >= SMART_TURN_RECHECK_SECONDS:
+                    self.turn_checked_at = now
+                    p_complete = smart_turn_probability(self.dict_speech_frames)
+                    log(f"Smart Turn P(complete)={p_complete:.2f} after {silence_dur:.2f}s silence")
+                    if p_complete >= SMART_TURN_COMPLETE_THRESHOLD:
+                        self.turn_done = True
+                should_flush = self.turn_done or silence_dur >= flush_after
 
                 if not should_flush and self.pending_fast_flush and silence_dur >= FAST_COMMAND_SILENCE_SECONDS:
                     log(f"Fast command phrase detected after {silence_dur:.1f}s silence -> flushing now")
