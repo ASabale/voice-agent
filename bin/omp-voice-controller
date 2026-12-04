@@ -311,11 +311,10 @@ WAKE_SEND_WINDOW_SECONDS = 30.0
 SPEAKER_FILE = Path(os.environ.get("OMP_VOICE_SPEAKER_FILE", str(Path.home() / ".local" / "share" / "omp-voice" / "speaker.npy")))
 SPEAKER_MODEL = "speechbrain/spkrec-ecapa-voxceleb"
 SPEAKER_MODEL_DIR = SPEAKER_FILE.parent / "models" / "spkrec-ecapa-voxceleb"
-# Measured 2026-11-25 on the controller's own mic path (sounddevice), enrollment from
-# live mic takes: user min 0.49 / median 0.64; another voice (old probe captures)
-# max 0.07. Replies use a clone of the user's voice (VoiceBox profile "Akshay"), so
-# echo scores like the user: the gate rejects other people, AEC must handle echo.
-SPEAKER_THRESHOLD = 0.40
+# Measured 2026-11-25 & 2026-12-04 on the controller's own mic path (sounddevice):
+# another voice / TTS echo max ~0.10; user soft/casual speech dips to 0.32–0.47.
+# 0.30 preserves soft-volume recall while still rejecting other speakers (>3x margin).
+SPEAKER_THRESHOLD = float(os.environ.get("OMP_VOICE_SPEAKER_THRESHOLD", "0.30"))
 SPEAKER_SAMPLE_RATE = 16000
 SPEAKER_MIN_SECONDS = 1.0
 SPEAKER_ENROLL_SECONDS = 30.0
@@ -4481,7 +4480,7 @@ class MicState:
             return False
         slot: queue.Queue = queue.Queue(maxsize=1)
         try:
-            jobs.put_nowait({"audio": audio_f32, "prompt": prompt, "slot": slot})
+            jobs.put_nowait({"audio": audio_f32, "prompt": prompt, "slot": slot, "kind": kind})
         except queue.Full:
             if kind == "tts_barge":
                 self.tts_barge_next = (audio_f32, prompt)
@@ -6059,8 +6058,11 @@ def run_daemon(
     chunk_samples = 1280  # 80 ms frames
 
     whisper_jobs: queue.Queue = queue.Queue(maxsize=1)
-    def _whisper_text(audio_f32: np.ndarray, prompt: str | None) -> str:
-        audio_f32 = _voxlock.isolate_clip(audio_f32)
+    def _whisper_text(audio_f32: np.ndarray, prompt: str | None, kind: str = "") -> str:
+        # VoxLock clip isolation is expensive (~330-850 ms); run it only on barge-in clips
+        # so idle_verify stays fast and doesn't back up the single-slot Whisper worker.
+        if kind.startswith("tts_barge"):
+            audio_f32 = _voxlock.isolate_clip(audio_f32)
         segments, _info = whisper.transcribe(
             audio_f32,
             language="en",
@@ -6077,7 +6079,7 @@ def run_daemon(
             except queue.Empty:
                 continue
             try:
-                text = _whisper_text(job["audio"], job["prompt"])
+                text = _whisper_text(job["audio"], job["prompt"], job.get("kind", ""))
             except Exception as exc:
                 log(f"whisper worker failed: {exc}")
                 text = ""
