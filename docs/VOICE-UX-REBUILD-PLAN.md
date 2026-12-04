@@ -65,4 +65,11 @@
 ---
 
 ## 3. Progress Log
-- **2026-12-04**: Completed initial baseline audit (499/500 Py, 150/150 TS, live logs analyzed). Starting Phase 1 & Phase 2 diagnostics.
+- **2026-12-04**:
+  - **Phase 1 (`2a2fdff`)**: Built `scripts/eval_voice_matrix.py`, aligned `test_wake_replay.py` to wake-over-TTS immediate dictation contract (500/500 Py, 150/150 TS).
+  - **Phase 2 (`426d18b`)**: Lowered `SPEAKER_THRESHOLD` `0.40 -> 0.30` (env-overridable via `OMP_VOICE_SPEAKER_THRESHOLD`), scoped VoxLock clip isolation in `_whisper_text` to `tts_barge*` jobs only. Restarted controller; Akshay confirmed normal-volume wake works on first try.
+  - **Phase 4A (`3bc8975`)**: Parallelized `/barge-in` fan-out in `silence_speech` (0.5s join ceiling) to eliminate 2.71s `fn` reply-stop stalls.
+  - **Phase 4B (A/B verified)**: Swept `AEC_CORRELATION_GUARD` (`0.55` vs `0.45` vs `0.40`) on `ab-barge-meta.json` (pure echo) and `ab-stop-meta*.json` (TTS + normal "Stop") with WebRTC AEC + VoxLock + Whisper:
+    - `0.55` (current): **2/2 clean "Stop." hits**, **0/1 false stops** (`'Stay quiet.'`).
+    - `0.45` / `0.40`: **LOST "Stop."** on `ab-stop-meta.json` (WebRTC AEC over-cancelled the user's "Stop").
+    - Decision: **Keep `AEC_CORRELATION_GUARD = 0.55`**. Do not lower it.
