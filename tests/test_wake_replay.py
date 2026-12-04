@@ -79,11 +79,11 @@ def _window(first: int, last: int) -> tuple[tuple[float, float], ...]:
 
 
 def test_a_barge_stop_does_not_block_the_next_wake_for_45_seconds() -> None:
-    """quiet2.wav 22:26:54: a TTS stop on "Hey Jarvis" set a 45 s wake block, and the next wakes were lost."""
-    pcm = _pcm(70, marks=(10, 48))  # stop at 0.8 s, then a wake at 3.84 s
+    """quiet2.wav 22:26:54: a TTS barge on "Hey Jarvis" stops playback and immediately opens Handy (no 45 s wake block)."""
+    pcm = _pcm(70, marks=(10, 48))  # barge at 0.8 s during TTS
     result = replay.replay(pcm, START, oww=_Marked(), vad=_Vad(), raw_oww=_Marked(), tts=_window(2, 18))
     assert len(result.stops) == 1
-    assert [t for t, _ in result.wakes] == [START + 48 * 0.08]
+    assert [t for t, _ in result.wakes] == [START + 10 * 0.08]
 
 
 def test_the_raw_wake_model_is_warm_when_the_reply_starts() -> None:
