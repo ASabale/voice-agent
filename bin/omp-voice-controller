@@ -1411,7 +1411,7 @@ class VoxLockIsolator:
         self._buf = np.zeros(0, dtype=np.float32)
 
     def start(self) -> bool:
-        if os.environ.get("OMP_VOICE_VOXLOCK", "1") == "0":
+        if os.environ.get("OMP_VOICE_VOXLOCK", "0") != "1":
             return False
         enroll_path = Path(os.environ.get("OMP_VOICE_VOXLOCK_ENROLL", str(VOXLOCK_ENROLL_FILE)))
         if not enroll_path.is_file():
