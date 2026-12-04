@@ -5509,11 +5509,11 @@ def publish_listening(mic: "MicState") -> None:
 # of replies, then VoiceBox returns it on its own. 6 GB keeps it near the
 # floor; the restart waits for VOICEBOX_QUIET_SECONDS without playback so it
 # never lands between the sentences of one reply.
-VOICEBOX_MAX_GB = float(os.environ.get("OMP_VOICE_VOICEBOX_MAX_GB", "4.5"))
-VOICEBOX_QUIET_SECONDS = 5.0
+VOICEBOX_MAX_GB = float(os.environ.get("OMP_VOICE_VOICEBOX_MAX_GB", "6"))
+VOICEBOX_QUIET_SECONDS = 12.0
 HANDY_MAX_GB = float(os.environ.get("OMP_VOICE_HANDY_MAX_GB", "2"))
 MEMORY_GUARD_INTERVAL_SECONDS = 15.0
-MEMORY_GUARD_RESTART_BACKOFF_SECONDS = 300.0
+MEMORY_GUARD_RESTART_BACKOFF_SECONDS = 90.0
 VOICEBOX_APP_DIR = "/Applications/Voicebox.app/Contents/MacOS/"
 
 
@@ -5610,7 +5610,7 @@ def memory_guard_step(mic: "MicState", now: float, last_restart: dict) -> None:
     quiet = now - mic.last_tts_seen >= VOICEBOX_QUIET_SECONDS
     vb = voicebox_footprint_gb()
     if vb > VOICEBOX_MAX_GB and now - last_restart.get("voicebox", -1e9) > MEMORY_GUARD_RESTART_BACKOFF_SECONDS:
-        critical = vb > 2 * VOICEBOX_MAX_GB
+        critical = vb > 1.5 * VOICEBOX_MAX_GB
         if critical or (not busy and quiet and not is_voicebox_speaking()):
             if critical and is_voicebox_speaking():
                 silence_speech(False)
