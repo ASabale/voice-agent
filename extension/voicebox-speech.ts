@@ -1729,6 +1729,8 @@ export default function voiceboxSpeech(pi: {
   pi.on("before_agent_start", (event, ctx) => {
     if (inert) return undefined;
     if (ctx) latestCtx = ctx;
+    // A new user prompt supersedes any previous reply still playing or queued.
+    stopPlayback();
     if (humanizeMode && event && typeof event === "object" && "systemPrompt" in event && Array.isArray(event.systemPrompt)) {
       return {
         systemPrompt: [...(event.systemPrompt as string[]), VOICE_SYSTEM_INSTRUCTION],
