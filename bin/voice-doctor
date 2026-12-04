@@ -46,8 +46,20 @@ HANDY_DIR = HOME / "Library" / "Application Support" / "com.pais.handy"
 HANDY_DB = HANDY_DIR / "history.db"
 HANDY_LOG = HOME / "Library" / "Logs" / "com.pais.handy" / "handy.log"
 CRASH_DIR = HOME / "Library" / "Logs" / "DiagnosticReports"
-LAUNCHD_JOB = "com.akshay.omp-voice-controller"
-LAUNCHD_PLIST = Path.home() / "Library/LaunchAgents/com.akshay.omp-voice-controller.plist"
+def _resolve_launchd_job() -> tuple[str, Path]:
+    env_label = os.environ.get("OMP_VOICE_LAUNCHD_LABEL", "").strip()
+    agents_dir = HOME / "Library" / "LaunchAgents"
+    if env_label:
+        return env_label, agents_dir / f"{env_label}.plist"
+    user_label = f"com.{os.environ.get('USER', 'omp')}.omp-voice-controller"
+    for label in (user_label, "com.omp.voice-controller"):
+        plist = agents_dir / f"{label}.plist"
+        if plist.is_file():
+            return label, plist
+    return "com.omp.voice-controller", agents_dir / "com.omp.voice-controller.plist"
+
+
+LAUNCHD_JOB, LAUNCHD_PLIST = _resolve_launchd_job()
 WAKE_FIXTURE = ROOT / "tests" / "fixtures" / "hey-jarvis-say.wav"
 SPEECH_LOG = STATE_DIR / "speech.log"
 

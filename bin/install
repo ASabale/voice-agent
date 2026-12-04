@@ -29,5 +29,72 @@ chmod +x "$HOME/.local/bin/voice-play"
 ln -sfn "$ROOT/extension/voicebox-speech.ts" "$HOME/.omp/agent/extensions/voicebox-speech.ts"
 ln -sfn "$ROOT/grammar.json" "$HOME/.local/share/omp-voice/grammar.json"
 ln -sfn "$ROOT/skills/conversational-collaboration" "$HOME/.omp/agent/managed-skills/conversational-collaboration"
+
+# Build the Core Audio system output tap if Swift is available and binary is missing.
+if [ ! -x "$ROOT/bin/omp-system-audio-tap" ] && command -v swiftc >/dev/null 2>&1 && [ -f "$ROOT/tools/system_audio_tap.swift" ]; then
+  echo "Building Core Audio system audio tap..."
+  swiftc -O "$ROOT/tools/system_audio_tap.swift" -o "$ROOT/bin/omp-system-audio-tap" || echo "Warning: could not build omp-system-audio-tap; system-audio AEC disabled"
+fi
+
+# Generate a generic LaunchAgent plist if the user does not already have one.
+AGENTS_DIR="$HOME/Library/LaunchAgents"
+EXISTING_PLIST=""
+for candidate in "$AGENTS_DIR/com.${USER:-omp}.omp-voice-controller.plist" "$AGENTS_DIR/com.omp.voice-controller.plist"; do
+  if [ -f "$candidate" ]; then
+    EXISTING_PLIST="$candidate"
+    break
+  fi
+done
+if [ -z "$EXISTING_PLIST" ]; then
+  mkdir -p "$AGENTS_DIR"
+  PLIST="$AGENTS_DIR/com.omp.voice-controller.plist"
+  cat > "$PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.omp.voice-controller</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>$HOME/.local/bin/omp-voice-controller</string>
+    <string>run</string>
+    <string>--wake-word</string>
+    <string>hey_jarvis</string>
+    <string>--wake-threshold</string>
+    <string>0.35</string>
+    <string>--pause-seconds</string>
+    <string>2.0</string>
+    <string>--idle-timeout</string>
+    <string>15.0</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>OMP_VOICE_DUCK_VOLUME</key>
+    <string>20</string>
+    <key>OMP_VOICE_STREAM_PLAYER</key>
+    <string>1</string>
+  </dict>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>StandardOutPath</key>
+  <string>$STATE/controller-restart.log</string>
+  <key>StandardErrorPath</key>
+  <string>$STATE/controller-restart.log</string>
+</dict>
+</plist>
+EOF
+  echo "Created LaunchAgent plist: $PLIST"
+fi
+
 echo "Linked $ROOT into ~/.local/bin, ~/.omp/agent/extensions, and the voice grammar"
-echo "Reload the OMP session, then run: omp-voice-controller start"
+echo "Next steps:"
+echo "  1. Create a voice profile in VoiceBox, then run: ./bin/install <ProfileName>"
+echo "  2. Enroll your voice: omp-voice-controller enroll"
+echo "  3. Start & verify: launchctl bootstrap gui/\$(id -u) ${EXISTING_PLIST:-$AGENTS_DIR/com.omp.voice-controller.plist} && voice-doctor"

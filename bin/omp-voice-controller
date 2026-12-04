@@ -1259,105 +1259,17 @@ def echo_over_cancels(mic: np.ndarray, cleaned: np.ndarray, reference: np.ndarra
     return echo_correlation(mic, reference) < AEC_CORRELATION_GUARD
 
 
+from voice_agent.system_tap import SYSTEM_TAP_RING_SAMPLES, SystemAudioTap as _BaseSystemAudioTap
+from voice_agent.voxlock_isolator import VoxLockIsolator as _BaseVoxLockIsolator
+
 SYSTEM_TAP_BIN = Path(__file__).resolve().parent / "omp-system-audio-tap"
-SYSTEM_TAP_RING_SAMPLES = MIC_RENDER_RATE * 2  # 2.0 s rolling far-end reference
 
 
-class SystemAudioTap:
-    """Streams 16 kHz mono system output from omp-system-audio-tap for AEC."""
+class SystemAudioTap(_BaseSystemAudioTap):
+    """Controller-bound SystemAudioTap with default binary and logging."""
 
     def __init__(self, binary: Path = SYSTEM_TAP_BIN) -> None:
-        self._binary = binary
-        self._lock = threading.Lock()
-        self._ring = np.zeros(SYSTEM_TAP_RING_SAMPLES, dtype=np.int16)
-        self._pos = 0
-        self._filled = 0
-        self._last_read = 0.0
-        self._proc: subprocess.Popen | None = None
-        self._stop = threading.Event()
-        self._thread: threading.Thread | None = None
-
-    def start(self) -> bool:
-        if os.environ.get("OMP_VOICE_SYSTEM_TAP", "1") == "0":
-            return False
-        if not self._binary.is_file():
-            return False
-        self._stop.clear()
-        self._thread = threading.Thread(target=self._loop, daemon=True)
-        self._thread.start()
-        return True
-
-    def stop(self) -> None:
-        self._stop.set()
-        proc = self._proc
-        if proc is not None:
-            try:
-                proc.terminate()
-            except Exception:
-                pass
-
-    def _append(self, samples: np.ndarray) -> None:
-        n = len(samples)
-        if n == 0:
-            return
-        with self._lock:
-            if n >= SYSTEM_TAP_RING_SAMPLES:
-                self._ring[:] = samples[-SYSTEM_TAP_RING_SAMPLES:]
-                self._pos = 0
-                self._filled = SYSTEM_TAP_RING_SAMPLES
-            else:
-                end = self._pos + n
-                if end <= SYSTEM_TAP_RING_SAMPLES:
-                    self._ring[self._pos:end] = samples
-                else:
-                    first = SYSTEM_TAP_RING_SAMPLES - self._pos
-                    self._ring[self._pos:] = samples[:first]
-                    self._ring[: n - first] = samples[first:]
-                self._pos = end % SYSTEM_TAP_RING_SAMPLES
-                self._filled = min(SYSTEM_TAP_RING_SAMPLES, self._filled + n)
-            self._last_read = time.monotonic()
-
-    def _loop(self) -> None:
-        chunk_bytes = 320  # 160 int16 samples (10 ms at 16 kHz)
-        while not self._stop.is_set():
-            try:
-                proc = subprocess.Popen(
-                    [str(self._binary)],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                )
-                self._proc = proc
-                log_once("system-tap-start", f"System audio tap started ({self._binary.name})")
-                assert proc.stdout is not None
-                while not self._stop.is_set():
-                    raw = proc.stdout.read(chunk_bytes)
-                    if not raw:
-                        break
-                    usable = (len(raw) // 2) * 2
-                    if usable > 0:
-                        self._append(np.frombuffer(raw[:usable], dtype=np.int16))
-            except Exception as exc:
-                log_once("system-tap-err", f"System audio tap error: {exc}")
-            finally:
-                if self._proc is not None:
-                    try:
-                        self._proc.terminate()
-                        self._proc.wait(timeout=1.0)
-                    except Exception:
-                        pass
-                    self._proc = None
-            if not self._stop.is_set():
-                time.sleep(1.0)
-
-    def recent(self, n: int) -> np.ndarray | None:
-        with self._lock:
-            if self._filled < n or (time.monotonic() - self._last_read) > 0.5:
-                return None
-            start = (self._pos - n) % SYSTEM_TAP_RING_SAMPLES
-            if start + n <= SYSTEM_TAP_RING_SAMPLES:
-                return self._ring[start : start + n].copy()
-            first = SYSTEM_TAP_RING_SAMPLES - start
-            return np.concatenate((self._ring[start:], self._ring[: n - first]))
+        super().__init__(binary=binary, log_once_fn=lambda k, m: log_once(k, m))
 
 
 _system_tap = SystemAudioTap()
@@ -1402,88 +1314,16 @@ def _cancel_system_tap_echo(mic: np.ndarray) -> np.ndarray:
 VOXLOCK_ENROLL_FILE = STATE_DIR / "voxlock-enroll.wav"
 
 
-class VoxLockIsolator:
-    """Streaming target-speaker isolator (VoxLock INT8 ONNX) ahead of wake/VAD."""
+class VoxLockIsolator(_BaseVoxLockIsolator):
+    """Controller-bound VoxLockIsolator with default state dir and logging."""
 
     def __init__(self) -> None:
-        self._vl = None
-        self._enroll: np.ndarray | None = None
-        self._stream = None
-        self._buf = np.zeros(0, dtype=np.float32)
-
-    def start(self) -> bool:
-        stream_on = os.environ.get("OMP_VOICE_VOXLOCK", "0") == "1"
-        barge_on = os.environ.get("OMP_VOICE_VOXLOCK_BARGE", "1") != "0"
-        if not stream_on and not barge_on:
-            return False
-        enroll_path = Path(os.environ.get("OMP_VOICE_VOXLOCK_ENROLL", str(VOXLOCK_ENROLL_FILE)))
-        if not enroll_path.is_file():
-            fallback = STATE_DIR / "wake-test" / "ab-fresh-1.wav"
-            if fallback.is_file():
-                enroll_path = fallback
-            else:
-                log_once("voxlock-no-enroll", f"VoxLock disabled: enrollment clip missing ({enroll_path})")
-                return False
-        try:
-            import soundfile as sf
-            import voxlock
-
-            enroll, sr = sf.read(str(enroll_path), dtype="float32")
-            if enroll.ndim > 1:
-                enroll = enroll.mean(axis=1)
-            if sr != MIC_RENDER_RATE:
-                log_once("voxlock-sr", f"VoxLock disabled: enrollment sample rate {sr} != {MIC_RENDER_RATE}")
-                return False
-            precision = os.environ.get("OMP_VOICE_VOXLOCK_PRECISION", "int8")
-            threads = int(os.environ.get("OMP_VOICE_VOXLOCK_THREADS", "4"))
-            self._vl = voxlock.VoxLock(precision=precision, threads=threads)
-            self._enroll = enroll
-            if stream_on:
-                self._stream = self._vl.stream(enroll)
-                self._buf = np.zeros(0, dtype=np.float32)
-            mode = "stream+barge" if stream_on else "barge-only"
-            log(f"VoxLock isolator active (mode={mode}, precision={precision}, threads={threads}, enroll={enroll_path.name})")
-            return True
-        except Exception as exc:
-            log_once("voxlock-err", f"VoxLock disabled: {exc}")
-            self._vl = None
-            self._enroll = None
-            self._stream = None
-            return False
-
-    def isolate_clip(self, audio_f32: np.ndarray) -> np.ndarray:
-        """Isolate target speaker on a short clip inside the background Whisper worker."""
-        if self._vl is None or self._enroll is None or len(audio_f32) == 0:
-            return audio_f32
-        try:
-            return np.asarray(self._vl.isolate(np.asarray(audio_f32, dtype=np.float32), sample=self._enroll), dtype=np.float32)
-        except Exception as exc:
-            log_once("voxlock-clip-err", f"VoxLock clip isolation error: {exc}")
-            return audio_f32
-
-    def process(self, frame: np.ndarray) -> np.ndarray:
-        if self._stream is None:
-            return frame
-        n = len(frame)
-        if n == 0:
-            return frame
-        try:
-            f32 = np.asarray(frame, dtype=np.float32) / 32768.0
-            out = self._stream.push(f32)
-            if len(out):
-                self._buf = np.concatenate((self._buf, out)) if len(self._buf) else out
-            if len(self._buf) >= n:
-                chunk = self._buf[:n]
-                self._buf = self._buf[n:]
-            elif len(self._buf) > 0:
-                chunk = np.pad(self._buf, (n - len(self._buf), 0))
-                self._buf = np.zeros(0, dtype=np.float32)
-            else:
-                return np.zeros(n, dtype=np.int16)
-            return np.clip(chunk * 32768.0, -32768, 32767).astype(np.int16)
-        except Exception as exc:
-            log_once("voxlock-step-err", f"VoxLock frame error: {exc}")
-            return frame
+        super().__init__(
+            state_dir=STATE_DIR,
+            enroll_file=VOXLOCK_ENROLL_FILE,
+            log_fn=lambda m: log(m),
+            log_once_fn=lambda k, m: log_once(k, m),
+        )
 
 
 _voxlock = VoxLockIsolator()
@@ -4561,7 +4401,7 @@ class MicState:
             return ""
         # Drain any finished in-flight job (e.g. fast_cmd that completed while we waited on Handy)
         # before treating Whisper as busy.
-        self.poll_whisper()
+        self.take_whisper()
         if self.whisper_pending is not None:
             log("whisper busy; local fallback skipped")
             return ""
@@ -5857,9 +5697,14 @@ def warm_voicebox() -> None:
         except Exception:
             time.sleep(2.0)
     try:
-        name = (STATE_DIR / "profile").read_text(encoding="utf-8").strip() or "Akshay"
+        profile_file = STATE_DIR / "profile"
+        name = profile_file.read_text(encoding="utf-8").strip() if profile_file.is_file() else ""
         profiles = json.loads(urllib.request.urlopen(f"{base}/profiles", timeout=5.0).read())
-        pid = next(p["id"] for p in profiles if p.get("name") == name)
+        pid = next((p["id"] for p in profiles if p.get("name") == name), None)
+        if pid is None and profiles:
+            pid = profiles[0]["id"]
+        if pid is None:
+            raise RuntimeError("no VoiceBox profiles available")
         body = json.dumps({"text": "Ready.", "profile_id": pid, "language": "en", "model_size": "0.6B"}).encode()
         req = urllib.request.Request(f"{base}/generate/stream", data=body, headers={"Content-Type": "application/json"})
         urllib.request.urlopen(req, timeout=120.0).read()
