@@ -5054,7 +5054,7 @@ class MicState:
                 self.enter_dictating(f"Wake word over TTS (score={wake_score:.2f})", oww, vad)
                 return True
             floor = sorted(self.tts_rms_floor)[len(self.tts_rms_floor) // 2] if self.tts_rms_floor else 0.0
-            gate = max(speech_floor_rms(self.room.babble), floor * 1.8)
+            gate = max(RMS_SPEECH_FLOOR, self.room.babble * 1.25, floor * 1.5)
             if self.on_headphones:
                 hot = vad_score >= 0.25 and rms >= 180.0
                 user_voice = hot
@@ -5087,7 +5087,7 @@ class MicState:
                     and not echo_left
                     and (
                         not calibrated
-                        or self.near_end_last > max(self.room.babble * 0.75, NEAR_END_MARGIN_RMS)
+                        or self.near_end_last > max(self.room.babble * 0.4, NEAR_END_MARGIN_RMS)
                     )
                 )
                 self.tts_loud_run = self.tts_loud_run + 1 if hot else 0
