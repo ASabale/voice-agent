@@ -56,7 +56,11 @@ def _parse_wav(data: bytes) -> tuple[int, int, np.ndarray] | None:
         pos += 8 + size
     if not rate or not channels or not pcm:
         return None
-    samples = np.frombuffer(pcm, dtype="<i2")
+    frame_bytes = 2 * channels
+    usable = (len(pcm) // frame_bytes) * frame_bytes
+    if usable == 0:
+        return None
+    samples = np.frombuffer(pcm[:usable], dtype="<i2")
     samples = samples.reshape(-1, channels)
     return rate, channels, samples
 
@@ -84,14 +88,18 @@ def time_stretch(samples: np.ndarray, rate: int, speed: float) -> np.ndarray:
         if k == 0 or hi <= lo:
             start = min(max(0, nominal), max(0, len(x) - win))
         else:
-            # Pick the input offset that best continues the previous frame.
+            # Pick the input offset that best continues the previous frame using
+            # normalized cross-correlation so loud transients do not hijack alignment.
             target = mono[prev + hop_out : prev + hop_out + win]
             region = mono[lo : hi + win]
             if len(target) < win:
                 start = lo
             else:
                 corr = np.correlate(region, target, mode="valid")
-                start = lo + int(np.argmax(corr))
+                reg_sq = np.cumsum(np.concatenate(([0.0], region * region)))
+                win_energy = np.maximum(reg_sq[win:] - reg_sq[:-win], 1e-6)
+                norm_corr = corr / np.sqrt(win_energy)
+                start = lo + int(np.argmax(norm_corr))
         seg = x[start : start + win]
         if len(seg) < win:
             break
@@ -132,29 +140,52 @@ def main() -> int:
 
     gain = _load_gain(args.gain_file)
     target = gain
+    gain_sig: tuple[int, int] | None = None
+    try:
+        st = args.gain_file.stat()
+        gain_sig = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        gain_sig = None
     fade = max(1, int(rate * 0.03))  # 30 ms: long enough to avoid a click, short enough to feel instant
     # The clip's last samples ramp to zero too, so a clip that ends mid-waveform does not click.
     tail = min(fade, len(samples))
     samples = samples.astype(np.float32)
     samples[len(samples) - tail :] *= np.linspace(1.0, 0.0, tail, dtype=np.float32)[:, None]
-    with sd.OutputStream(samplerate=rate, channels=channels, dtype="int16") as out:
+    with sd.OutputStream(samplerate=rate, channels=channels, dtype="int16", latency="high") as out:
         i = 0
         while i < len(samples):
             if stop["flag"]:
-                # A stop fades the next 30 ms out instead of cutting mid-waveform:
-                # an abrupt cut (and kill -9) was heard as a screech at the end of replies.
+                # A stop fades the next 30 ms out and flushes 60 ms of silence
+                # before closing the stream so CoreAudio never cuts mid-buffer.
                 ramp = samples[i : i + fade] * gain
                 ramp *= np.linspace(1.0, 0.0, len(ramp), dtype=np.float32)[:, None]
-                out.write(ramp.astype(np.int16))
+                out.write(np.clip(ramp, -32768, 32767).astype(np.int16))
+                out.write(np.zeros((max(1, int(rate * 0.06)), channels), dtype=np.int16))
                 break
-            # Ramp toward the target gain so a duck change does not click.
+            prev_gain = gain
+            # Ramp smoothly toward the target gain per sample so ducking never steps/clicks.
             if gain != target:
                 step = min(1.0, chunk / max(rate * 0.05, 1))
                 gain += (target - gain) * step
                 if abs(target - gain) < 0.01:
                     gain = target
-            target = _load_gain(args.gain_file)
-            out.write((samples[i : i + chunk] * gain).astype(np.int16))
+            try:
+                st = args.gain_file.stat()
+                sig = (st.st_mtime_ns, st.st_size)
+                if sig != gain_sig:
+                    gain_sig = sig
+                    target = _load_gain(args.gain_file)
+            except OSError:
+                if gain_sig is not None:
+                    gain_sig = None
+                    target = 1.0
+            block = samples[i : i + chunk]
+            if prev_gain != gain:
+                env = np.linspace(prev_gain, gain, len(block), dtype=np.float32)[:, None]
+                scaled = block * env
+            else:
+                scaled = block * gain
+            out.write(np.clip(scaled, -32768, 32767).astype(np.int16))
             i += chunk
     return 0
 

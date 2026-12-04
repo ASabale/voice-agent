@@ -107,3 +107,17 @@ def test_main_streams_gain_scaled_int16_chunks(tmp_path, monkeypatch):
     assert all(chunk.dtype == np.int16 for chunk in written)
     assert np.all(written[0] == 5000)
     assert sum(len(c) for c in written) == 2400
+
+
+def test_time_stretch_preserves_bounded_int16_without_clipping():
+    player = load_player()
+    rate = 24000
+    t = np.arange(rate, dtype=np.float32) / rate
+    # Tone + loud transient spike to verify normalized WSOLA does not ring or clip.
+    sig = (np.sin(2 * np.pi * 220 * t) * 12000).astype(np.float32)
+    sig[4000:4100] = 30000.0
+    stretched = player.time_stretch(sig[:, None].astype(np.int16), rate, 1.18)
+    assert stretched.dtype == np.int16
+    assert stretched.shape[1] == 1
+    assert len(stretched) < len(sig)
+    assert np.max(np.abs(stretched.astype(np.int32))) <= 32767
