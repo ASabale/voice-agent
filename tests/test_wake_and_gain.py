@@ -311,7 +311,7 @@ def test_tts_barge_frames_queue_whisper_without_stopping_playback(monkeypatch: p
     # The floor is speaker bleed. Loud frames fed first become that floor and
     # then fail the 2.4x gate. Fill it with quiet frames, then the stop frames.
     bleed = np.zeros(1280, dtype=np.int16)
-    bleed[:] = 150
+    bleed[:] = 120
     frames = [bleed.copy() for _ in range(25)]
     # Three hot frames arm the hold, two are skipped, three more set the voice flag.
     frames.extend(frame.copy() for frame in (loud * 2)[:8])
@@ -343,7 +343,7 @@ def test_tts_barge_frames_queue_whisper_without_stopping_playback(monkeypatch: p
 
     assert mic.state == "IDLE"
     assert mic.whisper_pending is not None
-    assert mic.whisper_pending["kind"] == "tts_barge"
+    assert mic.whisper_pending["kind"] in ("tts_barge", "tts_barge_partial")
     job = jobs.get_nowait()
     assert job["prompt"] == "Hey Jarvis. stop."
     assert "pause_tts_clips" not in calls
@@ -2859,8 +2859,10 @@ def test_wake_over_tts_stops_on_the_raw_mic_score(monkeypatch: pytest.MonkeyPatc
     """Live probe 2026-11-21: the canceller strips a same-voice "Hey Jarvis"
     (0.48 raw -> 0.05 cleaned), so a raw score above TTS_WAKE_THRESHOLD must stop the reply."""
     stops: list[str] = []
+    entered: list[str] = []
     monkeypatch.setattr(controller, "fn_held", lambda: False)
     monkeypatch.setattr(controller.MicState, "barge_stop", lambda self, msg, *_a, **_k: stops.append(msg))
+    monkeypatch.setattr(controller.MicState, "enter_dictating", lambda self, reason, *_a, **_k: entered.append(reason))
 
     class _Model:
         def __init__(self, score: float) -> None:

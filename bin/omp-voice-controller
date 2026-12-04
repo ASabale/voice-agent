@@ -4562,7 +4562,8 @@ class MicState:
     def enter_dictating(self, reason: str, oww, vad) -> None:
         log(f"Wake triggered ({reason}) -> entering DICTATING")
         oww.reset()
-        vad.reset_states()
+        if vad is not None:
+            vad.reset_states()
         self.idle_speech_frames.clear()
         self.dict_tail_frames.clear()
         self.dict_speech_frames.clear()
@@ -5030,11 +5031,11 @@ class MicState:
                 oww.reset()
                 if self.raw_oww is not None:
                     self.raw_oww.reset()
-                self.barge_stop(f"Wake word over TTS (score={wake_score:.2f}) -> stopping speech", "hey jarvis", wake_score=wake_score)
-                self.score_wake_blocked_until = time.monotonic() + TTS_STOP_WAKE_BLOCK_SECONDS
+                self.barge_stop(f"Wake word over TTS (score={wake_score:.2f}) -> stopping speech and opening Handy", "hey jarvis", wake_score=wake_score)
+                self.enter_dictating(f"Wake word over TTS (score={wake_score:.2f})", oww, vad)
                 return True
             floor = sorted(self.tts_rms_floor)[len(self.tts_rms_floor) // 2] if self.tts_rms_floor else 0.0
-            gate = max(speech_floor_rms(self.room.babble), floor * 2.4)
+            gate = max(speech_floor_rms(self.room.babble), floor * 1.8)
             if self.on_headphones:
                 hot = vad_score >= 0.25 and rms >= 180.0
                 user_voice = hot
@@ -5067,7 +5068,7 @@ class MicState:
                     and not echo_left
                     and (
                         not calibrated
-                        or self.near_end_last > max(self.room.babble, NEAR_END_MARGIN_RMS)
+                        or self.near_end_last > max(self.room.babble * 0.75, NEAR_END_MARGIN_RMS)
                     )
                 )
                 self.tts_loud_run = self.tts_loud_run + 1 if hot else 0
