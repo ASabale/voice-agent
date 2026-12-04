@@ -2803,12 +2803,24 @@ _BARGE_TAILS = (
 _WAKE_WORDS = ("hey", "jarvis")
 
 
+_STOP_TAILS = (
+    [],
+    ["it"],
+    ["that"],
+    ["now"],
+    ["please"],
+    ["talking"],
+    ["speaking"],
+)
+
+
 def _is_playback_barge(tokens: list[str]) -> bool:
     """A short barge over our own TTS. Not a sentence that merely ends in stop.
 
     The Whisper clip mixes the burst with reply bleed, so the interrupt phrase
     can be flanked by a word or two of hallucinated transcript. The phrase
-    itself still has to appear verbatim: an optional wake prefix, then "stop",
+    itself still has to appear verbatim: an optional wake prefix, then "stop"
+    (or repeated "stop", or "stop it/that/now/please/talking/speaking"),
     or "hold on" plus an optional a/one second/sec, and nothing else.
     """
     if tokens and all(token == "stop" for token in tokens):
@@ -2816,7 +2828,7 @@ def _is_playback_barge(tokens: list[str]) -> bool:
     body = list(tokens)
     while body and body[0] in _WAKE_WORDS:
         body.pop(0)
-    if body and all(token == "stop" for token in body):
+    if body and (all(token == "stop" for token in body) or (body[0] == "stop" and body[1:] in _STOP_TAILS)):
         return True
     for i in range(len(tokens) - 1):
         if tokens[i] == "hold" and tokens[i + 1] == "on" and tokens[i + 2:] in _BARGE_TAILS:
@@ -4854,15 +4866,15 @@ class MicState:
                 user_voice = self.tts_loud_run >= 2
                 clip_limit = 16
                 clip_floor = 80.0
-            # A spoken word starts with frames loud enough for the gate but
-            # with a VAD score still below the threshold, so the gate opens
-            # only at the third hot frame. Keep the whole current burst above
-            # the gate so the clip holds the onset, not just the tail. Bleed
-            # sits below the gate and never enters the burst.
+            # Keep up to 2 AEC-cleaned pre-onset frames (160 ms) so soft
+            # word-initial consonants like the "S" in "Stop" are preserved,
+            # plus every consecutive frame above the gate in the current burst.
             if rms >= gate:
                 self.tts_pre_roll.append(frame.copy())
             else:
-                self.tts_pre_roll.clear()
+                while len(self.tts_pre_roll) > 1:
+                    self.tts_pre_roll.popleft()
+                self.tts_pre_roll.append(frame.copy())
             just_held = False
             if self.tts_barge_waiting:
                 # Watchdog: a hold stuck on a busy Whisper queue must never
@@ -4879,13 +4891,12 @@ class MicState:
                 # Do not SIGSTOP the clip here. The words are not known yet, and
                 # pausing speaker bleed stops the reply and starts it again.
                 # A confirmed stop calls stop_playback. Anything else leaves it playing.
-                # The clip is the burst above the gate: bleed never qualifies, and
-                # a quiet frame clears the burst, so the clip cannot be seeded with
-                # the playback instead of the interruption.
+                # No post-hold frame skip: SIGSTOP is gone, and skipping 2 frames
+                # (160 ms) threw away the second half of short words like "Stop".
                 self.tts_barge_held = True
                 self.tts_barge_voice = False
                 self.tts_barge_quiet = 0
-                self.tts_barge_skip = 2
+                self.tts_barge_skip = 0
                 self.tts_barge_loud = 0
                 self.tts_barge_partial_kicked = False
                 just_held = True
@@ -4920,10 +4931,12 @@ class MicState:
             ):
                 duck_output_volume(self)
             keep = False
+            tail_keep = False
+            barge_keep_rms = max(120.0, speech_floor_rms(self.room.babble) * 0.8)
             if self.tts_barge_held and not just_held:
                 if self.tts_barge_skip > 0:
                     self.tts_barge_skip -= 1
-                elif rms >= 220.0:
+                elif rms >= barge_keep_rms:
                     self.tts_barge_loud += 1
                     self.tts_barge_quiet = 0
                     if self.tts_barge_loud >= 3:
@@ -4932,6 +4945,13 @@ class MicState:
                     keep = True
                 else:
                     self.tts_barge_quiet += 1
+                    # Keep the first 2 trailing frames (160 ms) after speech
+                    # drops so Whisper hears final stops/plosives like the "p"
+                    # in "Stop" instead of cutting the clip mid-release.
+                    if self.tts_barge_quiet <= 2 and len(self.tts_stop_frames) < clip_limit:
+                        tail_keep = True
+            if tail_keep:
+                self.tts_stop_frames.append(frame.copy())
             if keep:
                 self.tts_stop_silence = 0
                 self.tts_stop_frames.append(frame.copy())
@@ -5017,6 +5037,12 @@ class MicState:
                     if 2 <= n_frames <= 16 and peak >= clip_floor:
                         self.barge_stages["flush"] = time.monotonic()
                         audio_f32 = clip_for_whisper(clip.astype(np.float32) / 32768.0, 6.0)
+                        # Pad very short single-word clips ("Stop") with 160 ms
+                        # of silence on both ends so Whisper does not drop words
+                        # sitting right on the buffer boundary.
+                        if len(audio_f32) < int(0.6 * MIC_RENDER_RATE):
+                            pad = np.zeros(int(0.16 * MIC_RENDER_RATE), dtype=np.float32)
+                            audio_f32 = np.concatenate([pad, audio_f32, pad])
                         self.tts_barge_waiting = True
                         if not self.kick_whisper(jobs, "tts_barge", audio_f32, "Hey Jarvis. stop."):
                             if self.tts_barge_next is not None:
