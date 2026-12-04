@@ -97,11 +97,17 @@ CA_SCOPE_GLOBAL = 0x676C6F62
 # Room noise was opening Handy at 0.38–0.47. A real wake that night scored 0.53 and up.
 WAKE_SCORE_THRESHOLD = 0.50
 TTS_WAKE_SCORE_THRESHOLD = 0.35
+# Wakes scoring between --wake-threshold and WAKE_SCORE_THRESHOLD are the band
+# noise and room media reach (live 2026-11-26..12-02: ~19 of ~30 such wakes were
+# bangs, a video outro, or nearby conversation). They count only when the last
+# WAKE_WINDOW_FRAMES held real speech and the speaker gate accepts it.
+WAKE_WINDOW_FRAMES = 25  # 2 s at 80 ms
+WEAK_WAKE_MIN_SPEECH_FRAMES = 3  # 240 ms of Silero speech
 VAD_THRESHOLD = 0.40
 VAD_HEADPHONE_DICTATION = 0.15
 VAD_HEADPHONE_OVER_TTS = 0.25
 VAD_LAPTOP_OVER_TTS = 0.28
-RMS_SPEECH_FLOOR = 320.0
+RMS_SPEECH_FLOOR = 150.0
 RMS_HEADPHONE_DICTATION = 30.0
 RMS_HEADPHONE_OVER_TTS = 180.0
 RMS_LAPTOP_OVER_TTS_FLOOR = 140.0
@@ -171,8 +177,8 @@ UNMUTE_SECOND_DELAY_SECONDS = 0.65
 # a keyboard clatter, or a distant conversation opens the hold but must not
 # flicker the speaker volume. The duck itself ramps in steps instead of one
 # hard jump.
-DUCK_MIN_HOT_FRAMES = 3        # 80 ms frames: ~0.24 s of continuous hot audio; a spoken "Stop." ducks at once
-DUCK_MIN_RMS_FACTOR = 1.5      # duck only above 1.5x the hold gate, not just at it
+DUCK_MIN_HOT_FRAMES = 2        # 80 ms frames: ~0.16 s of continuous hot audio; a spoken "Stop." ducks at once
+DUCK_MIN_RMS_FACTOR = 1.2      # duck above 1.2x the hold gate so normal-volume barge-in ducks reliably
 DUCK_MAX_STUCK_SECONDS = 8.0   # watchdog: a stuck hold never leaves the speaker ducked
 DUCK_RETRY_BASE_SECONDS = 2.0  # first backoff after a failed restore attempt
 DUCK_RETRY_MAX_SECONDS = 16.0  # ceiling on the restore retry backoff
@@ -4175,6 +4181,7 @@ class MicState:
     barge_trace: list = field(default_factory=list)
     barge_onset_mono: float = 0.0
     idle_pre_roll: deque[np.ndarray] = field(default_factory=lambda: deque(maxlen=6))  # 480ms pre-roll
+    wake_window: deque[tuple[np.ndarray, float]] = field(default_factory=lambda: deque(maxlen=WAKE_WINDOW_FRAMES))
     idle_speech_frames: list[np.ndarray] = field(default_factory=list)
     dict_tail_frames: deque[np.ndarray] = field(default_factory=lambda: deque(maxlen=38))
     dict_speech_frames: list[np.ndarray] = field(default_factory=list)
@@ -4297,6 +4304,20 @@ class MicState:
             and len(_command_tokens(text)) <= FALSE_WAKE_MAX_WORDS
             and match_command(text) is None
         )
+
+    def weak_wake_is_user(self, score: float) -> bool:
+        """A below-WAKE_SCORE_THRESHOLD wake needs recent speech, and that speech must be the enrolled user."""
+        frames = list(self.wake_window)
+        speech = sum(1 for _, v in frames if v >= VAD_THRESHOLD)
+        if speech < WEAK_WAKE_MIN_SPEECH_FRAMES:
+            log(f"Weak wake ignored (score={score:.2f}): {speech} speech frames, not a voice")
+            return False
+        audio = np.concatenate([f for f, _ in frames]).astype(np.float32) / 32768.0
+        if not speaker_admits(audio):
+            log(f"Weak wake ignored (score={score:.2f}): not the enrolled user")
+            return False
+        self.wake_window.clear()
+        return True
 
     def enter_dictating(self, reason: str, oww, vad) -> None:
         log(f"Wake triggered ({reason}) -> entering DICTATING")
@@ -4612,7 +4633,7 @@ class MicState:
                     excess = _last_mic_rms - expected
                     self.near_end_last = (
                         excess
-                        if vad_score >= 0.55 and excess > max(self.room.babble, NEAR_END_MARGIN_RMS)
+                        if vad_score >= 0.35 and excess > max(self.room.babble, NEAR_END_MARGIN_RMS)
                         else 0.0
                     )
                 else:
@@ -4799,7 +4820,7 @@ class MicState:
                 # the reply's own words, so it must not open a hold.
                 echo_left = echo_left_blocks_hold(_last_residual_corr, _last_ref_rms, self.raw_wake_score)
                 hot = (
-                    vad_score >= 0.55
+                    vad_score >= 0.35
                     and rms >= gate
                     and not echo_left
                     and (
@@ -4811,7 +4832,7 @@ class MicState:
                 if self.tts_loud_run == 1:
                     self.barge_gate_mono = time.monotonic()
                     self.barge_stages = {"gate": self.barge_gate_mono}
-                user_voice = self.tts_loud_run >= 3
+                user_voice = self.tts_loud_run >= 2
                 clip_limit = 16
                 clip_floor = 80.0
             # A spoken word starts with frames loud enough for the gate but
@@ -5023,8 +5044,11 @@ class MicState:
         # Path 1: Fast neural keyword spotter, scored on the frame as captured.
         preds = oww.predict(frame)
         score = float(preds.get(wake_word, 0.0))
+        self.wake_window.append((frame.copy(), vad_score))
         if score >= wake_threshold:
             if now < self.score_wake_blocked_until:
+                return False
+            if score < WAKE_SCORE_THRESHOLD and not self.weak_wake_is_user(score):
                 return False
             self.enter_dictating(f"openWakeWord score={score:.2f}", oww, vad)
             return True
@@ -5227,6 +5251,11 @@ class MicState:
                         # Handy was closed or its recording was cancelled. Keep any words we already
                         # buffered, then go idle. Do not toggle Handy back on.
                         fallback_txt = self.transcribe_local_fallback(jobs, self.dict_speech_frames)
+                        if fallback_txt and not speaker_admits(
+                            np.concatenate(list(self.dict_speech_frames)).astype(np.float32) / 32768.0
+                        ):
+                            log(f"Speaker gate discarded local transcript {fallback_txt!r} (not the enrolled user)")
+                            fallback_txt = ""
                         if fallback_txt and self.dict_human_frames < DICT_HUMAN_MIN_FRAMES:
                             log(
                                 f"Discarded local Whisper transcript {fallback_txt!r}: "
@@ -5616,7 +5645,7 @@ def handle_captured_frame(
         # score still does: the phrase is often shorter than this window.
         preds = oww.predict(frame)
         score = float(preds.get(wake_word, 0.0) or 0.0)
-        if mic.state == "IDLE" and score >= wake_threshold and now >= mic.score_wake_blocked_until:
+        if mic.state == "IDLE" and score >= max(wake_threshold, WAKE_SCORE_THRESHOLD) and now >= mic.score_wake_blocked_until:
             mic.enter_dictating(f"openWakeWord score={score:.2f} during cooldown", oww, vad)
         return
     rms = float(np.sqrt(np.mean(frame.astype(np.float32) ** 2)))
