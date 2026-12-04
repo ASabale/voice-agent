@@ -1407,11 +1407,15 @@ class VoxLockIsolator:
     """Streaming target-speaker isolator (VoxLock INT8 ONNX) ahead of wake/VAD."""
 
     def __init__(self) -> None:
+        self._vl = None
+        self._enroll: np.ndarray | None = None
         self._stream = None
         self._buf = np.zeros(0, dtype=np.float32)
 
     def start(self) -> bool:
-        if os.environ.get("OMP_VOICE_VOXLOCK", "0") != "1":
+        stream_on = os.environ.get("OMP_VOICE_VOXLOCK", "0") == "1"
+        barge_on = os.environ.get("OMP_VOICE_VOXLOCK_BARGE", "1") != "0"
+        if not stream_on and not barge_on:
             return False
         enroll_path = Path(os.environ.get("OMP_VOICE_VOXLOCK_ENROLL", str(VOXLOCK_ENROLL_FILE)))
         if not enroll_path.is_file():
@@ -1433,15 +1437,30 @@ class VoxLockIsolator:
                 return False
             precision = os.environ.get("OMP_VOICE_VOXLOCK_PRECISION", "int8")
             threads = int(os.environ.get("OMP_VOICE_VOXLOCK_THREADS", "4"))
-            vl = voxlock.VoxLock(precision=precision, threads=threads)
-            self._stream = vl.stream(enroll)
-            self._buf = np.zeros(0, dtype=np.float32)
-            log(f"VoxLock isolator active (precision={precision}, threads={threads}, enroll={enroll_path.name})")
+            self._vl = voxlock.VoxLock(precision=precision, threads=threads)
+            self._enroll = enroll
+            if stream_on:
+                self._stream = self._vl.stream(enroll)
+                self._buf = np.zeros(0, dtype=np.float32)
+            mode = "stream+barge" if stream_on else "barge-only"
+            log(f"VoxLock isolator active (mode={mode}, precision={precision}, threads={threads}, enroll={enroll_path.name})")
             return True
         except Exception as exc:
             log_once("voxlock-err", f"VoxLock disabled: {exc}")
+            self._vl = None
+            self._enroll = None
             self._stream = None
             return False
+
+    def isolate_clip(self, audio_f32: np.ndarray) -> np.ndarray:
+        """Isolate target speaker on a short clip inside the background Whisper worker."""
+        if self._vl is None or self._enroll is None or len(audio_f32) == 0:
+            return audio_f32
+        try:
+            return np.asarray(self._vl.isolate(np.asarray(audio_f32, dtype=np.float32), sample=self._enroll), dtype=np.float32)
+        except Exception as exc:
+            log_once("voxlock-clip-err", f"VoxLock clip isolation error: {exc}")
+            return audio_f32
 
     def process(self, frame: np.ndarray) -> np.ndarray:
         if self._stream is None:
@@ -6041,6 +6060,7 @@ def run_daemon(
 
     whisper_jobs: queue.Queue = queue.Queue(maxsize=1)
     def _whisper_text(audio_f32: np.ndarray, prompt: str | None) -> str:
+        audio_f32 = _voxlock.isolate_clip(audio_f32)
         segments, _info = whisper.transcribe(
             audio_f32,
             language="en",
