@@ -192,12 +192,12 @@ def test_duck_only_after_sustained_loud_frames(monkeypatch, tmp_path) -> None:
 
     mic = controller.MicState()
     mic.room.observe(90.0)  # a quiet room heard before playback starts
-    for _ in range(2):
+    for _ in range(controller.DUCK_MIN_HOT_FRAMES - 1):
         controller.handle_captured_frame(
             mic, _burst(1), controller.time.time(), "fixture", _OwwStub(), _HotVad(),
             0.40, "hey_jarvis", 0.5, 5.0, 15.0, queue.Queue(maxsize=1),
         )
-    # Two hot frames (160 ms: a cough, a door) never touch the volume.
+    # Fewer than DUCK_MIN_HOT_FRAMES (brief transient) never touches the volume.
     assert mic.tts_stream_gain is None
     assert not (tmp_path / "stream-gain.json").exists()
 

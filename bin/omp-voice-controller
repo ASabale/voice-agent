@@ -1288,7 +1288,8 @@ def cancel_playback_echo(frame: np.ndarray, captured_at: float | None = None) ->
     rate = parsed.get("playback_rate")
     if isinstance(rate, bool) or not isinstance(rate, (int, float)):
         rate = 1.0
-    lag_wall = settled_echo_lag(mic, samples, when, started, paused_playback_seconds(when), float(rate))
+    paused = paused_playback_seconds(when)
+    lag_wall = settled_echo_lag(mic, samples, when, started, paused, float(rate))
     # WebRTC cancels a trailing echo best at 50-300 ms (VA-AEC-009). Only the lag
     # beyond that window is removed by delaying the reference itself.
     reference_shift = max(0, lag_wall - AEC_WEBRTC_TRAIL_SAMPLES)
@@ -1299,15 +1300,19 @@ def cancel_playback_echo(frame: np.ndarray, captured_at: float | None = None) ->
         when - reference_shift / MIC_RENDER_RATE,
         len(mic),
         float(rate),
-        paused_playback_seconds(when),
+        paused,
     )
     echo_when = when - lag_wall / MIC_RENDER_RATE
     # Attribution signals for the estimator, measured on the full-gain
-    # reference: what the speaker is emitting this frame, and how strongly the
-    # raw mic block matches the reference at any plausible flight lag. The
-    # attribution window is wider than the filter guard because the measured
-    # echo lags the render cursor by 400-600 ms on this machine.
-    _last_ref_rms = float(np.sqrt(np.mean(reverse.astype(np.float64) ** 2)))
+    # lag-aligned reference so echo_ratios and near_end_last compare the mic
+    # block against the exact speaker audio arriving at the mic right now
+    # (not the 200 ms-ahead WebRTC reverse block).
+    echo_ref = (
+        render_block_at(samples, started, echo_when, len(mic), float(rate), paused)
+        if lag_wall > 0
+        else reverse
+    )
+    _last_ref_rms = float(np.sqrt(np.mean(echo_ref.astype(np.float64) ** 2)))
     _last_echo_corr = echo_correlation(
         mic,
         _guard_reference(samples, started, when, len(mic), float(rate), AEC_ATTRIBUTION_LAG_MS * MIC_RENDER_RATE // 1000),
@@ -2949,28 +2954,37 @@ def kill_tts_clips() -> None:
         subprocess.run(["kill", "-9", *alive], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 
 
-def bridge_session_file() -> Path | None:
-    """Session file of the OMP process that owns the voice bridge."""
+def bridge_session_files() -> list[Path]:
+    """Session JSONL files of all live OMP processes that own a voice bridge."""
+    pids: list[str] = [str(pid) for pid in load_session_registry() if pid_alive(pid)]
+    if not pids:
+        try:
+            listeners = subprocess.check_output(["lsof", "-nP", "-iTCP:17494", "-sTCP:LISTEN"], text=True)
+            for line in listeners.splitlines()[1:]:
+                parts = line.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    pids.append(parts[1])
+        except (OSError, subprocess.CalledProcessError):
+            return []
+    if not pids:
+        return []
     try:
-        listeners = subprocess.check_output(["lsof", "-nP", "-iTCP:17494", "-sTCP:LISTEN"], text=True)
+        opened = subprocess.check_output(["lsof", "-nP", "-p", ",".join(pids)], text=True)
     except (OSError, subprocess.CalledProcessError):
-        return None
-    pid = ""
-    for line in listeners.splitlines()[1:]:
-        parts = line.split()
-        if len(parts) >= 2 and parts[1].isdigit():
-            pid = parts[1]
-            break
-    if not pid:
-        return None
-    try:
-        opened = subprocess.check_output(["lsof", "-nP", "-p", pid], text=True)
-    except (OSError, subprocess.CalledProcessError):
-        return None
+        return []
+    found: list[Path] = []
     for line in opened.splitlines():
         if "/sessions/" in line and line.endswith(".jsonl"):
-            return Path(line.split()[-1])
-    return None
+            p = Path(line.split()[-1])
+            if p not in found:
+                found.append(p)
+    return found
+
+
+def bridge_session_file() -> Path | None:
+    """Session file of an active OMP process that owns a voice bridge."""
+    files = bridge_session_files()
+    return files[0] if files else None
 
 
 def watch_submitted_messages() -> None:
@@ -2980,22 +2994,25 @@ def watch_submitted_messages() -> None:
     turn leaves idle, and this poll would then cancel that same turn
     ("Interrupted by user", 0 tokens). Wake and the fn barge-in still abort.
     """
-    path: Path | None = None
-    offset = 0
+    offsets: dict[Path, int] = {}
     while _daemon_running.is_set():
-        current = bridge_session_file()
-        if current != path:
-            path = current
-            offset = path.stat().st_size if path and path.exists() else 0
-        if path and path.exists():
+        current_files = bridge_session_files()
+        for dead in [p for p in offsets if p not in current_files]:
+            offsets.pop(dead, None)
+        for path in current_files:
+            if not path.exists():
+                continue
+            if path not in offsets:
+                offsets[path] = path.stat().st_size
+                continue
             size = path.stat().st_size
-            if size < offset:
-                offset = size
-            elif size > offset:
+            if size < offsets[path]:
+                offsets[path] = size
+            elif size > offsets[path]:
                 with path.open(encoding="utf-8", errors="replace") as handle:
-                    handle.seek(offset)
+                    handle.seek(offsets[path])
                     fresh = handle.read()
-                    offset = handle.tell()
+                    offsets[path] = handle.tell()
                 for line in fresh.splitlines():
                     try:
                         event = json.loads(line)
@@ -4742,21 +4759,23 @@ class MicState:
         # every word spoken while the reply was being stopped, and left a quick
         # tap with nothing to paste.
         fn_down = fn_held()
+        tts_now = self.tts_active or is_voicebox_speaking()
+        tts_recent = tts_now or (self.last_tts_seen > 0.0 and (now - self.last_tts_seen) < 5.0)
         if (
             not handy_file_mode()
             and fn_down
             and not self.fn_was_down
             and not self.fn_cut_busy
-            and (self.tts_active or is_voicebox_speaking())
+            and tts_recent
         ):
             self.fn_cut_busy = True
             self.tts_active = False
             kill_tts_clips()
             log("fn held during playback -> stopping speech before Handy keeps it")
             threading.Thread(target=self.run_fn_take, args=(oww, vad), daemon=True).start()
-        elif fn_down and self.fn_was_down and self.tts_active and not self.fn_cut_busy:
+        elif fn_down and self.fn_was_down and tts_now and not self.fn_cut_busy:
             # A reply that starts while fn is already held would be recorded
-            # into the take: silence it, keep the recording going.
+            # into the take: silence it immediately, keep the recording going.
             self.tts_active = False
             log("VoiceBox started while fn held -> silencing it")
             silence_speech(False)
@@ -5641,6 +5660,11 @@ def handle_captured_frame(
     publish_listening(mic)
     now = time.monotonic()
     if now < mic.cooldown_until:
+        # Even during cooldown, holding fn while VoiceBox speaks must silence it.
+        if fn_held() and not mic.fn_cut_busy and (mic.tts_active or is_voicebox_speaking()):
+            mic.tts_active = False
+            kill_tts_clips()
+            silence_speech(True)
         # The tail of "cancel that" must not open a new utterance. A wake
         # score still does: the phrase is often shorter than this window.
         preds = oww.predict(frame)
