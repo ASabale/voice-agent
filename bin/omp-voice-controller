@@ -4559,6 +4559,9 @@ class MicState:
         """
         if len(frames_list) < 6:
             return ""
+        # Drain any finished in-flight job (e.g. fast_cmd that completed while we waited on Handy)
+        # before treating Whisper as busy.
+        self.poll_whisper()
         if self.whisper_pending is not None:
             log("whisper busy; local fallback skipped")
             return ""
