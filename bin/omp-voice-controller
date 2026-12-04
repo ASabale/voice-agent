@@ -3293,13 +3293,33 @@ def silence_speech(abort_agent: bool) -> None:
         log_once("silence-target", f"resolve_delivery failed in silence_speech: {exc}")
         target = {"mode": "bridge", "port": 17494}
     target_base = bridge_base(target) if target.get("mode") == "bridge" else None
-    for base in live_bridge_bases():
-        bridge_request(
-            "/barge-in",
-            method="POST",
-            body={"abortAgent": bool(abort_agent) and base == target_base},
-            base=base,
-        )
+    bases = live_bridge_bases()
+    if len(bases) <= 1:
+        for base in bases:
+            bridge_request(
+                "/barge-in",
+                method="POST",
+                body={"abortAgent": bool(abort_agent) and base == target_base},
+                base=base,
+            )
+    else:
+        threads = [
+            threading.Thread(
+                target=bridge_request,
+                args=("/barge-in",),
+                kwargs={
+                    "method": "POST",
+                    "body": {"abortAgent": bool(abort_agent) and base == target_base},
+                    "base": base,
+                },
+                daemon=True,
+            )
+            for base in bases
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=0.5)
 
     def keep_killing() -> None:
         for _ in range(KILL_RETRY_COUNT):
