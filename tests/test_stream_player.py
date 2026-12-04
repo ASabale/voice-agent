@@ -99,14 +99,19 @@ def test_main_streams_gain_scaled_int16_chunks(tmp_path, monkeypatch):
             written.append(chunk)
 
     monkeypatch.setattr(player.sd, "OutputStream", FakeOut)
+    monkeypatch.setattr(player, "_device_samplerate", lambda fallback: fallback)
     monkeypatch.setattr(sys, "argv", ["voice-play", str(wav), "--gain-file", str(gain_file), "--chunk-ms", "10"])
     assert player.main() == 0
     assert opened.get("samplerate") == 24000
     assert opened.get("dtype") == "int16"
     assert written, "no chunks written"
     assert all(chunk.dtype == np.int16 for chunk in written)
-    assert np.all(written[0] == 5000)
-    assert sum(len(c) for c in written) == 2400
+    full = np.concatenate(written, axis=0)
+    # Leading 30 ms + trailing 80 ms silence pads bracket the 100 ms tone.
+    assert np.all(full[:720] == 0)
+    assert np.all(full[-1920:] == 0)
+    # Interior of the tone is scaled by gain=0.5 (10000 -> 5000).
+    assert np.all(full[1200:1800] == 5000)
 
 
 def test_time_stretch_preserves_bounded_int16_without_clipping():
